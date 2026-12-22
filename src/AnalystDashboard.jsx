@@ -1,0 +1,1769 @@
+import {
+  collection,
+  onSnapshot,
+  orderBy,
+  query,
+  doc,
+  getDoc,
+  setDoc,
+  serverTimestamp,
+  Timestamp,
+  updateDoc,
+  where,
+  arrayUnion
+} from "firebase/firestore";
+import { useEffect, useMemo, useState } from "react";
+import React from "react";
+import { auth, db } from "./firebase";
+
+/* ---------- SLA HELPERS (reused from Analyst Console) ---------- */
+
+const MS_IN_HOUR = 60 * 60 * 1000;
+const urgencyRank = { high: 3, medium: 2, low: 1 };
+const attentionOrder = { overdue: 0, delayed: 1, "on-time": 2 };
+
+function hoursSince(ts) {
+  if (!ts) return 0;
+  const d = ts.toDate ? ts.toDate() : new Date(ts);
+  return (Date.now() - d.getTime()) / MS_IN_HOUR;
+}
+
+function getSlaFlag(issue) {
+  if (issue.status === "open") {
+    const openedAt = issue.statusHistory?.[0]?.at;
+    if (openedAt && hoursSince(openedAt) > 24) return "delayed";
+  }
+  if (issue.status === "assigned") {
+    const assigned = issue.statusHistory?.find((h) => h.status === "assigned");
+    if (assigned && hoursSince(assigned.at) > 48) return "overdue";
+  }
+  return "on-time";
+}
+
+function tsToMillis(ts) {
+  if (!ts) return 0;
+  if (typeof ts === "number") return ts;
+  if (ts.toMillis) return ts.toMillis();
+  if (ts.seconds) return ts.seconds * 1000;
+  return 0;
+}
+
+function formatTimeAgo(ms) {
+  if (!ms) return "—";
+  const diff = Date.now() - ms;
+  const sec = Math.floor(diff / 1000);
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ago`;
+}
+
+const SLA_HOURS = {
+  open: 24,
+  assigned: 48,
+  in_progress: 72
+};
+
+function getSlaDisplay(issue) {
+  const now = Date.now();
+  const createdAtMs = tsToMillis(issue.createdAt);
+  const updatedAtMs = tsToMillis(issue.updatedAt);
+
+  if (issue.status === "open") {
+    const deadline = createdAtMs + SLA_HOURS.open * 60 * 60 * 1000;
+    const remaining = deadline - now;
+    if (remaining >= 0) {
+      return {
+        label: `⏱ SLA: ${formatDuration(remaining)} left`,
+        color: "#1b5e20",
+        breached: false
+      };
+    }
+    return {
+      label: `SLA BREACHED: ${formatDuration(remaining)} ago`,
+      color: "#b71c1c",
+      breached: true
+    };
+  }
+
+  if (issue.status === "assigned" || issue.status === "in_progress") {
+    const assignedEntry = issue.statusHistory?.find((h) => h.status === "assigned");
+    const assignedAtMs = tsToMillis(assignedEntry?.at) || createdAtMs;
+    const deadline = assignedAtMs + SLA_HOURS.assigned * 60 * 60 * 1000;
+    const remaining = deadline - now;
+    if (remaining >= 0) {
+      return {
+        label: `⏱ SLA: ${formatDuration(remaining)} left`,
+        color: "#1b5e20",
+        breached: false
+      };
+    }
+    return {
+      label: `SLA BREACHED: ${formatDuration(remaining)} ago`,
+      color: "#b71c1c",
+      breached: true
+    };
+  }
+
+  return { label: "SLA: complete", color: "#0d47a1", breached: false };
+}
+
+function formatDuration(ms) {
+  const abs = Math.abs(ms);
+  const totalMin = Math.floor(abs / (60 * 1000));
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+/* ---------- UI HELPERS ---------- */
+
+function pillStyle(bg, fg = "#fff") {
+  return {
+    background: bg,
+    color: fg,
+    padding: "4px 10px",
+    borderRadius: 999,
+    fontSize: 12,
+    fontWeight: 800,
+    lineHeight: "16px",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6
+  };
+}
+
+function statusPill(status) {
+  if (status === "open") return pillStyle("#fb8c00");
+  if (status === "assigned") return pillStyle("#1976d2");
+  if (status === "in_progress") return pillStyle("#6a1b9a");
+  if (status === "resolved") return pillStyle("#2e7d32");
+  return pillStyle("#455a64");
+}
+
+function urgencyPill(urg) {
+  if (urg === "high") return pillStyle("#d32f2f");
+  if (urg === "medium") return pillStyle("#f57c00");
+  if (urg === "low") return pillStyle("#388e3c");
+  return pillStyle("#455a64");
+}
+
+const STAFF_OPTIONS = [
+  { value: "soc_l1", label: "SOC Analyst L1" },
+  { value: "soc_l2", label: "SOC Analyst L2" },
+  { value: "incident_response", label: "Incident Response Team" },
+  { value: "threat_hunter", label: "Threat Hunter" },
+  { value: "forensics", label: "Digital Forensics" },
+  { value: "cloud_security", label: "Cloud Security Team" },
+  { value: "network_security", label: "Network Security Team" }
+];
+
+// 🔹 ENHANCED USER DISPLAY SYSTEM
+function getAnalystDisplayLabel(assignedTo, usersData) {
+  // If no assignment, return unassigned
+  if (!assignedTo) return "Unassigned";
+  
+  // Check if we have user data for this UID
+  if (usersData && usersData[assignedTo]) {
+    const userData = usersData[assignedTo];
+    
+    // Build display name based on user data
+    let displayName = userData.displayName || userData.email || "Unknown User";
+    
+    // Add role/level information
+    if (userData.analystLevel) {
+      const levelLabels = {
+        "L1": "L1 Analyst",
+        "L2": "L2 Analyst", 
+        "IR": "IR Specialist",
+        "TH": "Threat Hunter"
+      };
+      displayName += ` (${levelLabels[userData.analystLevel] || userData.analystLevel})`;
+    } else if (userData.role) {
+      const roleLabels = {
+        "admin": "Admin",
+        "analyst": "Analyst",
+        "student": "Student"
+      };
+      displayName += ` (${roleLabels[userData.role] || userData.role})`;
+    }
+    
+    return displayName;
+  }
+  
+  // Fallback to staff options if no user data
+  const found = STAFF_OPTIONS.find((x) => x.value === assignedTo);
+  if (found) return found.label;
+  
+  // Last resort: show the UID if it's a recognizable format
+  if (assignedTo.includes("@")) {
+    return assignedTo.split("@")[0]; // Show email prefix
+  }
+  return assignedTo; // Return as-is if nothing else matches
+}
+
+// 🔹 GENERATE USER OPTIONS FOR ASSIGNMENT DROPDOWN
+function generateUserOptions(usersData, currentUserRole) {
+  if (!usersData || Object.keys(usersData).length === 0) {
+    return STAFF_OPTIONS; // Fallback to old options if no user data
+  }
+  
+  const userOptions = [];
+  
+  Object.entries(usersData).forEach(([uid, userData]) => {
+    // Only show users that can be assigned (not admins unless current user is admin)
+    if (userData.role === 'admin' && currentUserRole !== 'admin') return;
+    
+    let displayName = userData.displayName || userData.email || "Unknown User";
+    
+    // Add analyst level information
+    if (userData.analystLevel) {
+      const levelLabels = {
+        "L1": "L1 Analyst",
+        "L2": "L2 Analyst", 
+        "IR": "IR Specialist",
+        "TH": "Threat Hunter"
+      };
+      displayName += ` (${levelLabels[userData.analystLevel] || userData.analystLevel})`;
+    } else if (userData.role) {
+      const roleLabels = {
+        "admin": "Admin",
+        "analyst": "Analyst",
+        "student": "Student"
+      };
+      displayName += ` (${roleLabels[userData.role] || userData.role})`;
+    }
+    
+    userOptions.push({
+      value: uid, // Use actual user UID
+      label: displayName,
+      level: userData.analystLevel || userData.role || 'unknown'
+    });
+  });
+  
+  // Sort by level priority: L2 > L1 > IR > TH > Student > Admin
+  const levelPriority = { 'L2': 1, 'L1': 2, 'IR': 3, 'TH': 4, 'analyst': 5, 'student': 6, 'admin': 7 };
+  
+  userOptions.sort((a, b) => {
+    const priorityA = levelPriority[a.level] || 999;
+    const priorityB = levelPriority[b.level] || 999;
+    return priorityA - priorityB;
+  });
+  
+  return userOptions;
+}
+
+/* ---------- ERROR BOUNDARY ---------- */
+class AnalystDashboardErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, error: null, errorInfo: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error, errorInfo) {
+    console.error("🚨 AnalystDashboard Error Boundary caught an error:", error, errorInfo);
+    this.setState({ error, errorInfo });
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div style={{ padding: 20, textAlign: 'center' }}>
+          <h2 style={{ color: 'var(--danger)', marginBottom: 16 }}>🚨 Analyst Dashboard Error</h2>
+          <div style={{ 
+            background: 'rgba(239, 68, 68, 0.1)', 
+            padding: 20, 
+            borderRadius: 8, 
+            marginTop: 20 
+          }}>
+            <h3>Something went wrong</h3>
+            <p style={{ color: 'var(--text-muted)', marginBottom: 12 }}>
+              The Analyst Dashboard encountered an error and could not display properly.
+            </p>
+            <details style={{ marginTop: 16 }}>
+              <summary style={{ cursor: 'pointer', color: 'var(--primary)' }}>🔍 Technical Details</summary>
+              <pre style={{ 
+                background: 'rgba(0,0,0,0.8)', 
+                color: '#fff', 
+                padding: 12, 
+                borderRadius: 4, 
+                fontSize: 12, 
+                overflow: 'auto',
+                textAlign: 'left'
+              }}>
+                {this.state.error && this.state.error.toString()}
+                {this.state.errorInfo && JSON.stringify(this.state.errorInfo, null, 2)}
+              </pre>
+            </details>
+            <button 
+              onClick={() => window.location.reload()}
+              style={{
+                background: 'var(--primary)',
+                color: '#fff',
+                border: 'none',
+                padding: '12px 24px',
+                borderRadius: 6,
+                fontSize: 14,
+                fontWeight: 600,
+                cursor: 'pointer',
+                marginTop: 20
+              }}
+            >
+              🔄 Reload Dashboard
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
+/* ---------- MAIN COMPONENT ---------- */
+
+export default function AnalystDashboard() {
+  const [issues, setIssues] = useState([]);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [analystLevel, setAnalystLevel] = useState(null);
+  const [analystTeam, setAnalystTeam] = useState(null);
+  const [usersData, setUsersData] = useState([]);
+  const [alerts, setAlerts] = useState([]);
+  const [message, setMessage] = useState("");
+  const [nowTick, setNowTick] = useState(Date.now());
+  
+  // 🔹 1 — Add Note State
+  const [noteText, setNoteText] = useState("");
+  
+  // 🔹 1 — Add Toast State
+  const [toast, setToast] = useState("");
+  
+  // 🔹 STEP 2 — Create Containment Action Function
+  const performContainment = async (issueId, actionType) => {
+    // Check if incident is locked
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+    
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        containmentActionTaken: actionType,
+        containmentCompletedAt: serverTimestamp(),
+        readyForManagerReview: true,
+        statusHistory: arrayUnion({
+          status: "contained",
+          at: Timestamp.now(),
+          note: `${actionType} performed by IR Team` 
+        }),
+        investigationHistory: arrayUnion({
+          action: actionType,
+          by: auth.currentUser?.uid,
+          at: Timestamp.now()
+        }),
+        updatedAt: serverTimestamp()
+      });
+    } catch (err) {
+      console.error("Containment failed", err);
+    }
+  };
+
+  // 🔹 STEP 3 — CAPABILITY FLAGS
+  const canEscalate = analystLevel === "L1" || analystLevel === "L2";
+  const canContain = analystLevel === "IR" || analystLevel === "L2";
+  const canReassign = analystLevel === "L2";
+  const canThreatHunt = analystLevel === "TH";
+  
+  // 🔹 3 — Create L1 Permission Boolean
+  const isL1 = analystTeam === "soc_l1";
+  
+  // 🔹 STEP 1 — Add IR Role Boolean
+  const isIR = analystTeam === "incident_response";
+  
+  useEffect(() => {
+    const t = setInterval(() => setNowTick(Date.now()), 60 * 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  // 🔹 FETCH ALL USERS DATA FOR DISPLAY
+  useEffect(() => {
+    const fetchUsersData = async () => {
+      try {
+        // Import needed functions
+        const { getDocs, collection } = await import("firebase/firestore");
+        
+        const usersSnapshot = await getDocs(collection(db, "users"));
+        const users = {};
+        
+        usersSnapshot.forEach(doc => {
+          users[doc.id] = {
+            uid: doc.id,
+            ...doc.data()
+          };
+        });
+        
+        setUsersData(users);
+        console.log("👥 Users data loaded for display:", Object.keys(users).length, "users");
+      } catch (error) {
+        console.error("❌ Error fetching users data:", error);
+      }
+    };
+    
+    fetchUsersData();
+  }, []);
+
+  // 🔹 ALERT SYSTEM - Generate alerts for important events
+  const activeAlerts = useMemo(() => {
+    const newAlerts = [];
+    // Show alerts for assigned incidents AND unassigned incidents that analysts can see
+    const active = issues.filter(i => !i.isDeleted && (
+      i.assignedTo === auth.currentUser?.uid || // Assigned to current user
+      (!i.assignedTo && i.status === "open") // Unassigned open incidents
+    ));
+    
+    active.forEach(issue => {
+      const slaDisplay = getSlaDisplay(issue);
+      
+      // SLA Breach Alerts
+      if (slaDisplay.breached) {
+        newAlerts.push({
+          id: `breach-${issue.id}`,
+          type: 'critical',
+          title: 'SLA Breached',
+          message: `"${issue.title}" has breached SLA - ${slaDisplay.label}`,
+          issueId: issue.id,
+          timestamp: Date.now()
+        });
+      }
+      
+      // SLA Approaching Alerts (within 1 hour)
+      else if (slaDisplay.remaining && slaDisplay.remaining < (60 * 60 * 1000)) {
+        newAlerts.push({
+          id: `approaching-${issue.id}`,
+          type: 'warning',
+          title: 'SLA Approaching',
+          message: `"${issue.title}" - ${slaDisplay.label}`,
+          issueId: issue.id,
+          timestamp: Date.now()
+        });
+      }
+      
+      // Delayed Assignment Alerts
+      if (issue.status === "open" && getSlaFlag(issue) === "delayed") {
+        newAlerts.push({
+          id: `delayed-open-${issue.id}`,
+          type: 'warning',
+          title: 'Delayed Assignment',
+          message: `"${issue.title}" has been open too long without assignment`,
+          issueId: issue.id,
+          timestamp: Date.now()
+        });
+      }
+      
+      // Delayed Action Alerts
+      if (issue.status === "assigned" && getSlaFlag(issue) === "overdue") {
+        newAlerts.push({
+          id: `delayed-action-${issue.id}`,
+          type: 'warning',
+          title: 'Action Required',
+          message: `"${issue.title}" assigned but not started - action required`,
+          issueId: issue.id,
+          timestamp: Date.now()
+        });
+      }
+    });
+    
+    // Sort by severity and timestamp
+    newAlerts.sort((a, b) => {
+      const severityOrder = { critical: 0, warning: 1, info: 2 };
+      if (severityOrder[a.type] !== severityOrder[b.type]) {
+        return severityOrder[a.type] - severityOrder[b.type];
+      }
+      return b.timestamp - a.timestamp;
+    });
+    
+    return newAlerts.slice(0, 10); // Limit to 10 most recent alerts
+  }, [issues, nowTick]);
+
+  /* ---------- REALTIME FETCH ---------- */
+  useEffect(() => {
+    const unsubAuth = auth.onAuthStateChanged(async (user) => {
+      if (!user) return;
+
+      // 🔹 STEP 1 — Fetch Analyst Role & Team First
+      const userRef = doc(db, "users", user.uid);
+      const userSnap = await getDoc(userRef);
+      
+      // 🔹 ENHANCED AUTH: Create profile if not exists
+      if (!userSnap.exists()) {
+        console.log("🔍 Creating new user profile for:", user.email);
+        await setDoc(userRef, {
+          role: "analyst",
+          analystLevel: "L1",
+          team: "soc_l1",
+          skills: [],
+          avgResolveTime: 0,
+          createdAt: serverTimestamp()
+        });
+        
+        // Set state for new user
+        setAnalystLevel("L1");
+        setAnalystTeam("soc_l1");
+        console.log("✅ New user profile created with L1 analyst level");
+      } else {
+        // Existing user - set capabilities from existing doc
+        const data = userSnap.data();
+        setAnalystLevel(data.analystLevel);
+        setAnalystTeam(data.team);
+        console.log("📋 Loaded existing user profile:", data.analystLevel, data.team);
+      }
+
+      // 🔹 STEP 2 — Set up incident listener separately
+      // This will be re-run when analystTeam changes
+      return () => {
+        // Cleanup function will be called when component unmounts or analystTeam changes
+      };
+    });
+  }, []);
+
+  // 🔹 STEP 3 — Set up incident listener based on analystTeam
+  useEffect(() => {
+    if (!analystTeam) {
+      console.log("⏳ Waiting for analyst team to load...");
+      return;
+    }
+
+    // 🔹 IR Team sees incidents assigned to IR Team, SOC L1 sees all incidents
+    const q =
+      analystTeam === "incident_response"
+        ? query(
+            collection(db, "issues"),
+            where("assignedTo", "==", "IR Team"),
+            where("isDeleted", "==", false),
+            orderBy("createdAt", "desc")
+          )
+        : query(
+            collection(db, "issues"),
+            where("isDeleted", "==", false),
+            orderBy("createdAt", "desc")
+          );
+
+    const unsubSnap = onSnapshot(q, (snap) => {
+      const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      console.log(` Loaded ${data.length} incidents for team: ${analystTeam}`);
+      console.log(" Team Debug - analystTeam value:", analystTeam);
+      console.log(" Team Debug - type:", typeof analystTeam);
+      console.log(" Team Debug - comparison:", analystTeam === "incident_response");
+      console.log(" IR incidents in data:", data.filter(i => i.assignedTo === "IR Team").length);
+      console.log(" Sample incident data:", data.slice(0, 3).map(i => ({ id: i.id, assignedTo: i.assignedTo, escalated: i.escalated })));
+      setIssues(data);
+    }, (error) => {
+      console.error(" Error fetching incidents:", error);
+      // Fallback: try without team filter
+      if (analystTeam && analystTeam !== 'admin' && error.message?.includes('index')) {
+        const fallbackQ = query(
+          collection(db, "issues"),
+          orderBy("urgencyScore", "desc"),
+          orderBy("createdAt", "desc")
+        );
+        onSnapshot(fallbackQ, (fallbackSnap) => {
+          const fallbackData = fallbackSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setIssues(fallbackData);
+          console.log("🔄 Using fallback query (no team filter)");
+        });
+      }
+    });
+
+    return () => unsubSnap();
+  }, [analystTeam]);
+
+  // 🔹 STEP 3 — ADD ESCALATION HANDLER
+  const escalateIncident = async (issueId) => {
+    // Check if incident is locked
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+    
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        escalated: true,
+        escalatedAt: serverTimestamp(),
+        escalatedTo: "soc_l2",
+        statusHistory: arrayUnion({
+          status: "escalated",
+          at: Timestamp.now(),
+          note: `Escalated by ${auth.currentUser?.email}` 
+        }),
+        investigationHistory: arrayUnion({
+          action: "escalated",
+          by: auth.currentUser?.uid,
+          at: Timestamp.now()
+        }),
+        updatedAt: serverTimestamp()
+      });
+
+      setToast("Incident escalated successfully");
+
+    } catch (err) {
+      setToast("Escalation failed");
+      console.error(err);
+    }
+  };
+
+  // 🔹 STEP 4 — AUTO HIDE MESSAGE AFTER 3 SECONDS
+  useEffect(() => {
+    if (message) {
+      const timer = setTimeout(() => setMessage(""), 3000);
+      return () => clearTimeout(timer);
+    }
+  }, [message]);
+
+  // 🔹 5 — Auto Hide Toast
+  useEffect(() => {
+    if (toast) {
+      setTimeout(() => setToast(""), 3000);
+    }
+  }, [toast]);
+
+  // 🔹 2 — Create addNote Function
+  const addNote = async (issueId) => {
+    // Check if incident is locked
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+    
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        analystNotes: arrayUnion({
+          note: noteText,
+          by: auth.currentUser?.uid,
+          at: Timestamp.now()
+        }),
+        investigationHistory: arrayUnion({
+          action: "note_added",
+          by: auth.currentUser?.uid,
+          at: Timestamp.now()
+        }),
+        updatedAt: serverTimestamp()
+      });
+      setNoteText("");
+    } catch (err) {
+      console.error("Note failed", err);
+    }
+  };
+
+  // 🔹 1 — Create adjustSeverity Function
+  const adjustSeverity = async (issueId, newUrgency) => {
+    // Check if incident is locked
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+    
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        urgency: newUrgency,
+        severityAdjustedBy: auth.currentUser?.uid,
+        statusHistory: arrayUnion({
+          status: "severity_adjusted",
+          at: Timestamp.now(),
+          note: `Urgency changed to ${newUrgency}` 
+        }),
+        investigationHistory: arrayUnion({
+          action: "severity_changed",
+          by: auth.currentUser?.uid,
+          at: Timestamp.now()
+        }),
+        updatedAt: serverTimestamp()
+      });
+    } catch (err) {
+      console.error("Severity adjustment failed", err);
+    }
+  };
+
+  // 🔹 1 — Create updateTriageStatus Function
+  const updateTriageStatus = async (issueId, newStatus) => {
+    // Check if incident is locked
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+    
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        triageStatus: newStatus,
+        statusHistory: arrayUnion({
+          status: newStatus,
+          at: Timestamp.now(),
+          note: `Triage marked as ${newStatus}` 
+        }),
+        investigationHistory: arrayUnion({
+          action: "triage_updated",
+          by: auth.currentUser?.uid,
+          at: Timestamp.now()
+        }),
+        updatedAt: serverTimestamp()
+      });
+    } catch (err) {
+      console.error("Triage update failed", err);
+    }
+  };
+
+  // 🔹 1 — Add requestContainment Function
+  const requestContainment = async (issueId) => {
+    // Check if incident is locked
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+    
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        escalated: true,
+        escalatedTo: "IR Team",
+        assignedTo: "IR Team",
+        assignedBy: auth.currentUser?.email,
+        containmentRequested: true,
+        containmentRequestedAt: serverTimestamp(),
+        status: "assigned",
+        updatedAt: serverTimestamp(),
+        statusHistory: arrayUnion({
+          status: "MANAGER_ACTION",
+          note: `Containment requested by ${auth.currentUser?.email}`,
+          at: Timestamp.now()
+        }),
+        investigationHistory: arrayUnion({
+          action: "containment_requested",
+          by: auth.currentUser?.uid,
+          at: Timestamp.now()
+        })
+      });
+    } catch (err) {
+      console.error("Containment request failed", err);
+    }
+  };
+
+  // 🔹 1 — Create getSlaWarning Function
+  const getSlaWarning = (issue) => {
+    const createdAtMs = issue.createdAt?.toMillis?.() ?? 0;
+    const now = Date.now();
+
+    if (!createdAtMs) return false;
+
+    if (issue.status === "open") {
+      const deadline = createdAtMs + 24 * 60 * 60 * 1000;
+      const remaining = deadline - now;
+      return remaining > 0 && remaining < 2 * 60 * 60 * 1000;
+    }
+
+    if (issue.status === "assigned" || issue.status === "in_progress") {
+      const assignedEntry = issue.statusHistory?.find(
+        (h) => h.status === "assigned"
+      );
+
+      const assignedAtMs = assignedEntry?.at?.toMillis?.() ?? createdAtMs;
+      const deadline = assignedAtMs + 48 * 60 * 60 * 1000;
+      const remaining = deadline - now;
+
+      return remaining > 0 && remaining < 2 * 60 * 60 * 1000;
+    }
+
+    return false;
+  };
+
+  // 1. Analyst Workload Panel
+  const analystWorkload = useMemo(() => {
+    void nowTick;
+    const workload = {};
+    const activeIssues = issues.filter(i => !i.isDeleted && i.status !== "resolved" && i.assignedTo === auth.currentUser?.uid);
+    
+    activeIssues.forEach(issue => {
+      const analyst = issue.assignedTo || "unassigned";
+      if (!workload[analyst]) {
+        workload[analyst] = { total: 0, active: 0, slaBreached: 0, escalated: 0, resolved: 0 };
+      }
+      workload[analyst].total++;
+      if (issue.status !== "resolved") workload[analyst].active++;
+      if (getSlaDisplay(issue).breached) workload[analyst].slaBreached++;
+      if (issue.escalated) workload[analyst].escalated++;
+      if (issue.status === "resolved") workload[analyst].resolved++;
+    });
+    
+    return workload;
+  }, [issues, nowTick]);
+
+  // 2. SLA Risk Monitor
+  const slaRiskData = useMemo(() => {
+    void nowTick;
+    const active = issues.filter(i => !i.isDeleted && i.assignedTo === auth.currentUser?.uid);
+    const approaching = [];
+    const breached = [];
+    const delayedOpen = [];
+    const delayedAssigned = [];
+
+    active.forEach(issue => {
+      const slaDisplay = getSlaDisplay(issue);
+      if (slaDisplay.breached) {
+        breached.push(issue);
+      } else {
+        approaching.push(issue);
+      }
+      
+      if (issue.status === "open" && getSlaFlag(issue) === "delayed") {
+        delayedOpen.push(issue);
+      }
+      if (issue.status === "assigned" && getSlaFlag(issue) === "overdue") {
+        delayedAssigned.push(issue);
+      }
+    });
+
+    return { approaching, breached, delayedOpen, delayedAssigned };
+  }, [issues, nowTick]);
+
+  // 3. Escalation Tracker
+  const escalatedIncidents = useMemo(() => {
+    return issues.filter(i => !i.isDeleted && i.escalated && i.assignedTo === auth.currentUser?.uid);
+  }, [issues]);
+
+  // 4. Incident Aging Monitor
+  const incidentAging = useMemo(() => {
+    void nowTick;
+    const active = issues.filter(i => !i.isDeleted && i.status !== "resolved" && i.assignedTo === auth.currentUser?.uid);
+    const agingData = {
+      lessThan1h: 0,
+      oneTo6h: 0,
+      sixTo24h: 0,
+      moreThan24h: 0
+    };
+
+    active.forEach(issue => {
+      const age = hoursSince(issue.createdAt);
+      if (age < 1) agingData.lessThan1h++;
+      else if (age < 6) agingData.oneTo6h++;
+      else if (age < 24) agingData.sixTo24h++;
+      else agingData.moreThan24h++;
+    });
+
+    return agingData;
+  }, [issues, nowTick]);
+
+  // 5. Category-wise Threat Count
+  const categoryThreatCount = useMemo(() => {
+    const threats = {};
+    issues.filter(i => !i.isDeleted && i.assignedTo === auth.currentUser?.uid).forEach(issue => {
+      threats[issue.category] = (threats[issue.category] || 0) + 1;
+    });
+    return threats;
+  }, [issues]);
+
+  // 6. Top 3 Hotspot Locations
+  const topHotspots = useMemo(() => {
+    const locations = {};
+    issues.filter(i => !i.isDeleted && i.assignedTo === auth.currentUser?.uid).forEach(issue => {
+      locations[issue.location] = (locations[issue.location] || 0) + 1;
+    });
+    return Object.entries(locations)
+      .sort(([,a], [,b]) => b - a)
+      .slice(0, 3)
+      .map(([loc, count]) => ({ location: loc, count }));
+  }, [issues]);
+
+  // 7. Urgency Distribution
+  const urgencyDistribution = useMemo(() => {
+    const distribution = { high: 0, medium: 0, low: 0 };
+    issues.filter(i => !i.isDeleted && i.assignedTo === auth.currentUser?.uid).forEach(issue => {
+      if (distribution[issue.urgency] !== undefined) {
+        distribution[issue.urgency]++;
+      }
+    });
+    return distribution;
+  }, [issues]);
+
+  // 8. Weekly Ops Summary
+  const weeklySummary = useMemo(() => {
+    const last7Days = issues.filter(i => !i.isDeleted && 
+      tsToMillis(i.createdAt) > Date.now() - 7 * 24 * 60 * 60 * 1000 &&
+      i.assignedTo === auth.currentUser?.uid
+    );
+
+    const total = last7Days.length;
+    const resolved = last7Days.filter(i => i.status === "resolved").length;
+    const slaBreached = last7Days.filter(i => getSlaDisplay(i).breached).length;
+
+    return {
+      total,
+      resolved,
+      slaBreached,
+      resolutionRate: total > 0 ? Math.round((resolved / total) * 100) : 0
+    };
+  }, [issues]);
+
+  // 9. Overall Stats
+  const overallStats = useMemo(() => {
+    void nowTick;
+    // Show stats for assigned incidents AND unassigned open incidents
+    const active = issues.filter(i => !i.isDeleted && (
+      i.assignedTo === auth.currentUser?.uid || // Assigned to current user
+      (!i.assignedTo && i.status === "open") // Unassigned open incidents
+    ));
+    
+    const open = active.filter(i => i.status === "open").length;
+    const assigned = active.filter(i => i.status === "assigned").length;
+    const inProgress = active.filter(i => i.status === "in_progress").length;
+    const resolved = active.filter(i => i.status === "resolved").length;
+    const breached = active.filter(i => getSlaDisplay(i).breached).length;
+    const escalated = active.filter(i => i.escalated).length;
+
+    return { open, assigned, inProgress, resolved, breached, escalated };
+  }, [issues, nowTick]);
+
+  // Status update handler
+  const updateStatus = async (issue, nextStatus) => {
+    // Check if incident is locked
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    const user = auth.currentUser;
+    const auditNote = nextStatus === "in_progress" ? `Investigation started by ${user?.email}` : 
+                     nextStatus === "resolved" ? `Resolved by ${user?.email}` : 
+                     `Status updated to ${nextStatus} by ${user?.email}`;
+
+    const updateData = {
+      status: nextStatus,
+      statusHistory: arrayUnion({
+        status: nextStatus,
+        at: Timestamp.now(),
+        note: auditNote
+      }),
+      updatedAt: serverTimestamp()
+    };
+    
+    if (nextStatus === "resolved") {
+      updateData.resolvedAt = serverTimestamp();
+    }
+
+    await updateDoc(doc(db, "issues", issue.id), updateData);
+  };
+
+  // Escalation handler
+  const escalateIssue = async (issue) => {
+    // Check if incident is locked
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    if (!canEscalate) {
+      alert("You don't have permission to escalate incidents.");
+      return;
+    }
+
+    const user = auth.currentUser;
+    await updateDoc(doc(db, "issues", issue.id), {
+      escalated: true,
+      escalatedAt: serverTimestamp(),
+      escalatedBy: user.email,
+      statusHistory: [
+        ...(issue.statusHistory || []),
+        { status: "escalated", at: Timestamp.now(), note: `Escalated by ${user.email}` }
+      ],
+      updatedAt: serverTimestamp()
+    });
+  };
+
+  // Reassignment handler
+  const reassignIssue = async (issue, newAnalyst) => {
+    // Check if incident is locked
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+    if (!canReassign) {
+      alert("You don't have permission to reassign incidents.");
+      return;
+    }
+
+    await updateDoc(doc(db, "issues", issue.id), {
+      assignedTo: newAnalyst,
+      status: "assigned",
+      statusHistory: [
+        ...(issue.statusHistory || []),
+        { status: "assigned", at: Timestamp.now(), note: `Reassigned by ${auth.currentUser?.email}` }
+      ],
+      updatedAt: serverTimestamp()
+    });
+  };
+
+  return (
+    <AnalystDashboardErrorBoundary>
+      <div style={{ padding: 16 }}>
+        
+        {/* 🔹 4 — Show Toast Message */}
+        {toast && (
+          <div
+            style={{
+              position: "fixed",
+              top: 20,
+              right: 20,
+              background: "#2e7d32",
+              color: "#fff",
+              padding: 10,
+              borderRadius: 8,
+              zIndex: 1000,
+              boxShadow: "0 4px 12px rgba(0,0,0,0.15)"
+            }}
+          >
+            {toast}
+          </div>
+        )}
+      
+      {/* 🔹 STEP 7 — DISPLAY ANALYST LEVEL BADGE */}
+      <div style={{ 
+        background: "rgba(6, 182, 212, 0.1)", 
+        borderRadius: 12, 
+        padding: 12, 
+        marginBottom: 16, 
+        border: "1px solid rgba(6, 182, 212, 0.3)" 
+      }}>
+        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-main)" }}>
+          🎯 Logged in as: SOC Analyst {analystLevel || 'Loading...'} | Team: {analystTeam || 'Loading...'}
+        </div>
+      </div>
+
+      {/* 🔹 ALERTS SYSTEM */}
+      {activeAlerts.length > 0 && (
+        <div className="glass-panel" style={{ padding: 16, marginBottom: 16 }}>
+          <h3 style={{ margin: "0 0 12px 0", color: "var(--text-main)" }}>🚨 Active Alerts</h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {activeAlerts.map(alert => (
+              <div key={alert.id} style={{
+                padding: 12,
+                borderRadius: 8,
+                border: alert.type === 'critical' 
+                  ? "1px solid var(--danger)" 
+                  : alert.type === 'warning'
+                  ? "1px solid var(--warning)"
+                  : "1px solid var(--primary)",
+                background: alert.type === 'critical'
+                  ? "rgba(239, 68, 68, 0.1)"
+                  : alert.type === 'warning'
+                  ? "rgba(245, 158, 11, 0.1)"
+                  : "rgba(25, 118, 210, 0.1)"
+              }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{
+                    fontSize: 16,
+                    color: alert.type === 'critical' 
+                      ? "var(--danger)"
+                      : alert.type === 'warning'
+                      ? "var(--warning)"
+                      : "var(--primary)"
+                  }}>
+                    {alert.type === 'critical' ? "🚨" : alert.type === 'warning' ? "⚠️" : "ℹ️"}
+                  </span>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text-main)" }}>
+                      {alert.title}
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      {alert.message}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <h2 style={{ marginBottom: 10 }}>SOC Analyst Console</h2>
+
+      {/* OVERVIEW STATS */}
+      <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
+        <h3>🔍 Operations Overview</h3>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 12, marginTop: 12 }}>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(6, 182, 212, 0.1)", borderRadius: 12, border: "1px solid rgba(6, 182, 212, 0.3)" }}>
+            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.open}</div>
+            <div style={{ color: "var(--text-muted)" }}>Open</div>
+          </div>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(139, 92, 246, 0.1)", borderRadius: 12, border: "1px solid rgba(139, 92, 246, 0.3)" }}>
+            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.assigned}</div>
+            <div style={{ color: "var(--text-muted)" }}>Assigned</div>
+          </div>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(168, 85, 247, 0.1)", borderRadius: 12, border: "1px solid rgba(168, 85, 247, 0.3)" }}>
+            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.inProgress}</div>
+            <div style={{ color: "var(--text-muted)" }}>In Progress</div>
+          </div>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(16, 185, 129, 0.1)", borderRadius: 12, border: "1px solid rgba(16, 185, 129, 0.3)" }}>
+            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--success)" }}>{overallStats.resolved}</div>
+            <div style={{ color: "var(--text-muted)" }}>Resolved</div>
+          </div>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(239, 68, 68, 0.1)", borderRadius: 12, border: "1px solid rgba(239, 68, 68, 0.3)" }}>
+            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--danger)" }}>{overallStats.breached}</div>
+            <div style={{ color: "var(--text-muted)" }}>SLA Breached</div>
+          </div>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(245, 158, 11, 0.1)", borderRadius: 12, border: "1px solid rgba(245, 158, 11, 0.3)" }}>
+            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--warning)" }}>{overallStats.escalated}</div>
+            <div style={{ color: "var(--text-muted)" }}>Escalated</div>
+          </div>
+        </div>
+      </div>
+
+      {/* WEEKLY SUMMARY */}
+      <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
+        <h3>📈 Weekly Ops Summary</h3>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 12, marginTop: 12 }}>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(6, 182, 212, 0.1)", borderRadius: 12, border: "1px solid rgba(6, 182, 212, 0.3)" }}>
+            <div style={{ fontSize: 20, fontWeight: 900, color: "var(--text-main)" }}>{weeklySummary.total}</div>
+            <div style={{ color: "var(--text-muted)" }}>Total Incidents</div>
+          </div>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(16, 185, 129, 0.1)", borderRadius: 12, border: "1px solid rgba(16, 185, 129, 0.3)" }}>
+            <div style={{ fontSize: 20, fontWeight: 900, color: "var(--success)" }}>{weeklySummary.resolved}</div>
+            <div style={{ color: "var(--text-muted)" }}>Resolved</div>
+          </div>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(239, 68, 68, 0.1)", borderRadius: 12, border: "1px solid rgba(239, 68, 68, 0.3)" }}>
+            <div style={{ fontSize: 20, fontWeight: 900, color: "var(--danger)" }}>{weeklySummary.slaBreached}</div>
+            <div style={{ color: "var(--text-muted)" }}>SLA Breached</div>
+          </div>
+          <div style={{ textAlign: "center", padding: 16, background: "rgba(245, 158, 11, 0.1)", borderRadius: 12, border: "1px solid rgba(245, 158, 11, 0.3)" }}>
+            <div style={{ fontSize: 20, fontWeight: 900, color: "var(--warning)" }}>{weeklySummary.resolutionRate}%</div>
+            <div style={{ color: "var(--text-muted)" }}>Resolution Rate</div>
+          </div>
+        </div>
+      </div>
+
+      {/* 🔹 STEP 5: DYNAMIC ACTION BUTTONS */}
+      <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
+        <h3>🛠 Quick Actions</h3>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 12 }}>
+          {canEscalate && (
+            <button 
+              onClick={() => {/* Handle escalation */}}
+              style={{
+                background: "var(--warning)",
+                color: "#fff",
+                border: "none",
+                padding: "8px 16px",
+                borderRadius: 6,
+                fontWeight: 600,
+                cursor: "pointer"
+              }}
+            >
+              🚨 Escalate Incident
+            </button>
+          )}
+          
+          {/* Quick containment actions removed - should be incident-specific */}
+          
+          {canReassign && (
+            <button 
+              onClick={() => {/* Handle reassignment */}}
+              style={{
+                background: "var(--primary)",
+                color: "#fff",
+                border: "none",
+                padding: "8px 16px",
+                borderRadius: 6,
+                fontWeight: 600,
+                cursor: "pointer"
+              }}
+            >
+              🔄 Reassign Analyst
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 🔹 STEP 6: THREAT HUNTER PANELS */}
+      {canThreatHunt && (
+        <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
+          <h3>🔍 Threat Hunting Intelligence</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginTop: 12 }}>
+            <div>
+              <h4 style={{ color: "var(--text-main)", marginBottom: 8 }}>🎯 Similar Incident Clusters</h4>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                Detect patterns and campaign activities across multiple incidents
+              </div>
+            </div>
+            <div>
+              <h4 style={{ color: "var(--text-main)", marginBottom: 8 }}>🛡 MITRE ATT&CK Mapping</h4>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                Threat intelligence and technique analysis for proactive defense
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* LIVE INCIDENTS MONITOR */}
+      <div className="glass-panel" style={{ padding: 20 }}>
+        <h3>🔴 Live Incidents Monitor</h3>
+        <div style={{ maxHeight: 400, overflowY: "auto", marginTop: 12 }}>
+          {(() => {
+            // Filter incidents based on user role
+            const displayIncidents = analystTeam === "incident_response"
+              ? issues.filter(
+                  (incident) =>
+                    incident.assignedTo === "IR Team" &&
+                    !incident.isDeleted
+                )
+              : issues.filter(incident => !incident.isDeleted);
+            
+            console.log(" Display Filter Debug - analystTeam:", analystTeam);
+            console.log(" Display Filter Debug - total issues:", issues.length);
+            console.log(" Display Filter Debug - IR assigned issues:", issues.filter(i => i.assignedTo === "IR Team").length);
+            console.log(" Display Filter Debug - displayIncidents length:", displayIncidents.length);
+            
+            return displayIncidents.slice(0, 20).map(issue => {
+            // 🔹 2 — Detect Warning in Incident Card
+            const slaWarning = getSlaWarning(issue);
+            
+            return (
+            <div key={issue.id} style={{ 
+              // 🔹 3 — Highlight Card Border
+              border: getSlaDisplay(issue).breached
+                ? "2px solid red"
+                : slaWarning
+                ? "2px solid orange"
+                : "1px solid var(--glass-border)", 
+              borderRadius: 8, 
+              padding: 12, 
+              marginBottom: 8,
+              background: getSlaDisplay(issue).breached ? "rgba(239, 68, 68, 0.1)" : "rgba(0, 0, 0, 0.2)"
+            }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontWeight: 900, fontSize: 14, color: "var(--text-main)" }}>
+                    {issue.title}
+                    {issue.locked && (
+                      <span style={{color:"red",fontWeight:"bold",marginLeft:8}}>
+                        🔒 Manager Locked
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, marginTop: 6, color: "var(--text-muted)" }}>
+                    📍 {issue.location} • 🧠 {issue.category} • 👷 {getAnalystDisplayLabel(issue.assignedTo, usersData)}
+                  </div>
+                  
+                  {/* 🔹 2 — Add Severity Dropdown in Incident Card */}
+                  {isL1 && (
+                    <select
+                      defaultValue={issue.urgency}
+                      onChange={(e) => adjustSeverity(issue.id, e.target.value)}
+                      style={{ 
+                        marginTop: 6,
+                        padding: "4px 8px",
+                        borderRadius: 4,
+                        fontSize: 11,
+                        border: "1px solid var(--glass-border)",
+                        background: "var(--glass-bg)",
+                        color: "var(--text-main)"
+                      }}
+                    >
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                    </select>
+                  )}
+                  
+                  {/* 🔹 2 — Add Triage Action Buttons Inside Incident Card */}
+                  {isL1 && (
+                    <div style={{ marginTop: 8 }}>
+                      <button 
+                        onClick={() => updateTriageStatus(issue.id, "in_review")}
+                        style={{
+                          background: "var(--secondary)",
+                          color: "#fff",
+                          border: "none",
+                          padding: "4px 8px",
+                          borderRadius: 4,
+                          fontSize: 10,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          marginRight: 4
+                        }}
+                      >
+                        🔍 Mark In Review
+                      </button>
+                      
+                      <button 
+                        onClick={() => updateTriageStatus(issue.id, "false_positive")}
+                        style={{
+                          background: "var(--warning)",
+                          color: "#fff",
+                          border: "none",
+                          padding: "4px 8px",
+                          borderRadius: 4,
+                          fontSize: 10,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          marginRight: 4
+                        }}
+                      >
+                        ❌ Mark False Positive
+                      </button>
+                      
+                      <button 
+                        onClick={() => updateTriageStatus(issue.id, "confirmed_threat")}
+                        style={{
+                          background: "var(--danger)",
+                          color: "#fff",
+                          border: "none",
+                          padding: "4px 8px",
+                          borderRadius: 4,
+                          fontSize: 10,
+                          fontWeight: 600,
+                          cursor: "pointer"
+                        }}
+                      >
+                        🚨 Confirm Threat
+                      </button>
+                    </div>
+                  )}
+                  
+                  {/* 🔹 2 — Add Containment Button in Incident Card */}
+                  {isL1 && issue.triageStatus === "confirmed_threat" && !issue.containmentRequested && (
+                    <button
+                      disabled={issue.locked === true}
+                      onClick={() => requestContainment(issue.id)}
+                      style={{ 
+                        marginTop: 6,
+                        background: "var(--warning)",
+                        color: "#fff",
+                        border: "none",
+                        padding: "4px 8px",
+                        borderRadius: 4,
+                        fontSize: 10,
+                        fontWeight: 600,
+                        cursor: "pointer"
+                      }}
+                    >
+                      🛡️ Request IR Containment
+                    </button>
+                  )}
+                  <div style={{ marginTop: 4, fontSize: 12, color: getSlaDisplay(issue).color }}>
+                    {getSlaDisplay(issue).label}
+                  </div>
+                  
+                  {/* 🔹 STEP 3 — Add IR Containment Panel in Incident Card */}
+                  {isIR && issue.containmentRequested && (
+                    <div style={{ marginTop: 10, padding: 8, background: "rgba(0,0,0,0.05)", borderRadius: 4 }}>
+                      <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>Containment Actions</b>
+                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                        <button 
+                          disabled={issue.locked === true}
+                          onClick={() => performContainment(issue.id, "isolate_host")}
+                          style={{ 
+                            background: "var(--danger)", 
+                            color: "#fff", 
+                            border: "none", 
+                            padding: "4px 8px", 
+                            borderRadius: 4, 
+                            fontSize: 10,
+                            opacity: issue.locked ? 0.5 : 1,
+                            cursor: issue.locked ? "not-allowed" : "pointer"
+                          }}
+                        >
+                          Isolate Host
+                        </button>
+                        <button 
+                          disabled={issue.locked === true}
+                          onClick={() => performContainment(issue.id, "disable_account")}
+                          style={{ 
+                            background: "var(--warning)", 
+                            color: "#fff", 
+                            border: "none", 
+                            padding: "4px 8px", 
+                            borderRadius: 4, 
+                            fontSize: 10,
+                            opacity: issue.locked ? 0.5 : 1,
+                            cursor: issue.locked ? "not-allowed" : "pointer"
+                          }}
+                        >
+                          Disable Account
+                        </button>
+                        <button 
+                          disabled={issue.locked === true}
+                          onClick={() => performContainment(issue.id, "block_ip")}
+                          style={{ 
+                            background: "var(--secondary)", 
+                            color: "#fff", 
+                            border: "none", 
+                            padding: "4px 8px", 
+                            borderRadius: 4, 
+                            fontSize: 10,
+                            opacity: issue.locked ? 0.5 : 1,
+                            cursor: issue.locked ? "not-allowed" : "pointer"
+                          }}
+                        >
+                          Block IP
+                        </button>
+                        <button 
+                          disabled={issue.locked === true}
+                          onClick={() => performContainment(issue.id, "patch_system")}
+                          style={{ 
+                            background: "var(--primary)", 
+                            color: "#fff", 
+                            border: "none", 
+                            padding: "4px 8px", 
+                            borderRadius: 4, 
+                            fontSize: 10,
+                            opacity: issue.locked ? 0.5 : 1,
+                            cursor: issue.locked ? "not-allowed" : "pointer"
+                          }}
+                        >
+                          Patch System
+                        </button>
+                        <button 
+                          disabled={issue.locked === true}
+                          onClick={() => performContainment(issue.id, "kill_process")}
+                          style={{ 
+                            background: "#455a64", 
+                            color: "#fff", 
+                            border: "none", 
+                            padding: "4px 8px", 
+                            borderRadius: 4, 
+                            fontSize: 10,
+                            opacity: issue.locked ? 0.5 : 1,
+                            cursor: issue.locked ? "not-allowed" : "pointer"
+                          }}
+                        >
+                          Kill Process
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  
+                  {/* 🔹 3 — Add Notes Panel Inside Each Live Incident Card */}
+                  {isL1 && (
+                    <textarea
+                      placeholder="Add investigation notes..."
+                      value={noteText}
+                      onChange={(e) => setNoteText(e.target.value)}
+                      style={{ 
+                        width: "100%", 
+                        marginTop: 8, 
+                        padding: 8,
+                        borderRadius: 4,
+                        border: "1px solid var(--glass-border)",
+                        background: "var(--glass-bg)",
+                        color: "var(--text-main)",
+                        fontSize: 12,
+                        minHeight: 60,
+                        resize: "vertical"
+                      }}
+                    />
+                  )}
+                  
+                  {isL1 && (
+                    <button
+                      disabled={issue.locked === true}
+                      onClick={() => addNote(issue.id)}
+                      style={{ 
+                        marginTop: 6,
+                        background: "var(--primary)",
+                        color: "#fff",
+                        border: "none",
+                        padding: "6px 12px",
+                        borderRadius: 4,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: "pointer"
+                      }}
+                    >
+                      📝 Add Note
+                    </button>
+                  )}
+                  
+                  {/* 🔹 4 — Display Analyst Notes Below Timeline */}
+                  {issue.analystNotes?.length > 0 && (
+                    <div style={{ marginTop: 12, padding: 8, background: "rgba(0,0,0,0.1)", borderRadius: 4 }}>
+                      <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>📝 Analyst Notes</b>
+                      {issue.analystNotes.map((n, idx) => (
+                        <div key={idx} style={{ 
+                          fontSize: 11, 
+                          color: "var(--text-muted)", 
+                          marginBottom: 4,
+                          padding: 4,
+                          background: "rgba(255,255,255,0.05)",
+                          borderRadius: 3,
+                          borderLeft: "2px solid var(--primary)"
+                        }}>
+                          <div style={{ fontSize: 10, color: "var(--text-muted)", marginBottom: 2 }}>
+                            {formatTimeAgo(tsToMillis(n.at))} • {getAnalystDisplayLabel(n.by, usersData)}
+                          </div>
+                          <div>{n.note}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  
+                  {/* 🔹 6 — Display Timeline Inside Incident Card */}
+                  {issue.investigationHistory?.length > 0 && (
+                    <div style={{ marginTop: 8, padding: 8, background: "rgba(0,0,0,0.05)", borderRadius: 4 }}>
+                      <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>🕐 Investigation Timeline</b>
+                      {issue.investigationHistory.map((h, idx) => (
+                        <div key={idx} style={{ 
+                          fontSize: 12, 
+                          color: "var(--text-muted)", 
+                          marginBottom: 4,
+                          padding: 4,
+                          background: "rgba(255,255,255,0.03)",
+                          borderRadius: 3,
+                          borderLeft: "2px solid var(--secondary)"
+                        }}>
+                          <div style={{ fontSize: 10, color: "var(--text-muted)", marginBottom: 2 }}>
+                            {h.action} at {new Date(h.at?.seconds * 1000).toLocaleTimeString()}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div style={{ textAlign: "right", marginLeft: 12 }}>
+                  <div style={{ fontSize: 12, fontWeight: 900, color: getSlaDisplay(issue).color }}>
+                    {getSlaDisplay(issue).label}
+                  </div>
+                  
+                  {/* 🔹 4 — Add Warning Label */}
+                  {slaWarning && (
+                    <span style={{
+                      display: "block",
+                      marginTop: 4,
+                      background: "#f57c00",
+                      color: "#fff",
+                      padding: "2px 6px",
+                      borderRadius: 12,
+                      fontSize: 10,
+                      fontWeight: 600
+                    }}>
+                      ⚠ SLA Near Breach
+                    </span>
+                  )}
+                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4, color: "var(--text-muted)" }}>
+                    {formatTimeAgo(tsToMillis(issue.createdAt))}
+                  </div>
+                  
+                  {/* 🔹 3 — Display Current Triage Status */}
+                  <div style={{ marginTop: 4 }}>
+                    <span style={{
+                      background: issue.triageStatus === "confirmed_threat" ? "var(--danger)" : 
+                                 issue.triageStatus === "false_positive" ? "var(--warning)" : 
+                                 issue.triageStatus === "in_review" ? "var(--secondary)" : "var(--primary)",
+                      color: "#fff",
+                      padding: "2px 6px",
+                      borderRadius: 12,
+                      fontSize: 10,
+                      fontWeight: 600
+                    }}>
+                      {issue.triageStatus || "pending"}
+                    </span>
+                    
+                    {/* 🔹 5 — Add Read-Only Label For Other Teams */}
+                    {!isL1 && (
+                      <span style={{
+                        marginLeft: 8,
+                        background: "#455a64",
+                        color: "#fff",
+                        padding: "2px 6px",
+                        borderRadius: 12,
+                        fontSize: 10,
+                        fontWeight: 600
+                      }}>
+                        Investigation Restricted
+                      </span>
+                    )}
+                    
+                    {/* 🔹 STEP 4 — Show Containment Completed Label */}
+                    {issue.containmentActionTaken && (
+                      <span style={{
+                        marginLeft: 8,
+                        background: "#2e7d32",
+                        color: "#fff",
+                        padding: "2px 6px",
+                        borderRadius: 12,
+                        fontSize: 10,
+                        fontWeight: 600
+                      }}>
+                        Contained: {issue.containmentActionTaken}
+                      </span>
+                    )}
+                    
+                    {/* 🔹 STEP 2 — Show Manager Review Label */}
+                    {issue.readyForManagerReview && (
+                      <span style={{
+                        marginLeft: 8,
+                        background: "#1976d2",
+                        color: "#fff",
+                        padding: "2px 6px",
+                        borderRadius: 12,
+                        fontSize: 10,
+                        fontWeight: 600
+                      }}>
+                        Awaiting Manager Review
+                      </span>
+                    )}
+                  </div>
+                  
+                  {/* 🔹 STEP 5: DYNAMIC INCIDENT ACTIONS */}
+                  <div style={{ display: "flex", gap: 6, marginTop: 8, flexDirection: "column" }}>
+                    {/* Claim button for unassigned incidents and old staff assignments */}
+                    {(!issue.assignedTo || (issue.assignedTo && ["soc_network", "soc_endpoint", "soc_email", "soc_identity", "soc_l1", "soc_l2", "incident_response", "threat_hunter", "forensics", "cloud_security", "network_security", "soc_netw"].includes(issue.assignedTo))) && issue.status === "open" && (
+                      <button 
+                        disabled={issue.locked === true}
+                        onClick={() => {
+                          // Assign incident to current user
+                          updateDoc(doc(db, "issues", issue.id), {
+                            assignedTo: auth.currentUser?.uid,
+                            assignedAt: serverTimestamp(),
+                            statusHistory: arrayUnion({
+                              status: "assigned",
+                              at: Timestamp.now(),
+                              note: `Claimed by ${auth.currentUser?.email}`
+                            }),
+                            updatedAt: serverTimestamp()
+                          });
+                        }}
+                        style={{
+                          background: "var(--success)",
+                          color: "#fff",
+                          border: "none",
+                          padding: "6px 12px",
+                          borderRadius: 4,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          marginBottom: 4
+                        }}
+                      >
+                        🎯 Claim Incident
+                      </button>
+                    )}
+                    
+                    {issue.status === "open" && (
+                      <button 
+                        disabled={issue.locked === true}
+                        onClick={() => updateStatus(issue, "in_progress")}
+                        style={{
+                          background: "var(--primary)",
+                          color: "#fff",
+                          border: "none",
+                          padding: "6px 12px",
+                          borderRadius: 4,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          marginBottom: 4
+                        }}
+                      >
+                        ▶ Start Investigation
+                      </button>
+                    )}
+                    
+                    {/* 🔹 STEP 6 — Add Escalate Button in Incident Card */}
+                    {isL1 && !issue.escalated && issue.status !== "resolved" && issue.triageStatus === "confirmed_threat" && (
+                      <button 
+                        disabled={issue.locked === true}
+                        onClick={() => escalateIncident(issue.id)}
+                        style={{
+                          background: "var(--warning)",
+                          color: "#fff",
+                          border: "none",
+                          padding: "6px 12px",
+                          borderRadius: 4,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          marginBottom: 4
+                        }}
+                      >
+                        ⚡ Escalate to L2
+                      </button>
+                    )}
+                    
+                    {canContain && (
+                      <button 
+                        disabled={issue.locked === true}
+                        onClick={() => performContainment(issue, "isolate_host")}
+                        style={{
+                          background: "var(--secondary)",
+                          color: "#fff",
+                          border: "none",
+                          padding: "6px 12px",
+                          borderRadius: 4,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          marginBottom: 4
+                        }}
+                      >
+                        🛡️ Contain
+                      </button>
+                    )}
+                    
+                    {canReassign && (
+                      <select
+                        defaultValue=""
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (v) reassignIssue(issue, v);
+                        }}
+                        style={{
+                          padding: "4px 8px",
+                          borderRadius: 4,
+                          fontSize: 11,
+                          border: "1px solid var(--glass-border)",
+                          background: "var(--glass-bg)",
+                          color: "var(--text-main)",
+                          marginBottom: 4
+                        }}
+                      >
+                        <option value="">Reassign to...</option>
+                        {generateUserOptions(usersData, analystLevel).map(userOption => (
+                          <option key={userOption.value} value={userOption.value}>
+                            {userOption.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+            );
+            });
+          })()}
+        </div>
+      </div>
+    </div>
+    </AnalystDashboardErrorBoundary>
+  );
+}

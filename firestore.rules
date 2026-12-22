@@ -1,0 +1,40 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Users collection - authenticated users can read/write their own profile
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+    
+    // Issues collection - team-based access control
+    match /issues/{issueId} {
+      // Read access - users can read issues assigned to their team
+      allow read: if request.auth != null && (
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.team == resource.data.assignedTeam ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.team == "soc_l1" ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin"
+      );
+      
+      // Create access - authenticated users can create issues
+      allow create: if request.auth != null;
+      
+      // Update access - Admin users or assigned analysts can modify
+      allow update: if request.auth != null && (
+        // Admin users can modify any incident
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin" ||
+        // Assigned analysts can modify their own incidents (with field restrictions)
+        (request.auth.uid == resource.data.assignedTo && 
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(["urgency", "triageStatus", "statusHistory", "investigationHistory", "analystNotes", "updatedAt", "containmentRequested", "escalated", "escalatedAt", "escalatedTo"]))
+      );
+      
+      // Delete access - NOT allowed (use soft archive with isDeleted field)
+      allow delete: if false;
+    }
+    
+    // Other collections - authenticated access
+    match /{document=**} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}
