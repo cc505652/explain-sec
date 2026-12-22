@@ -63,14 +63,23 @@ const Login = ({ onLoginSuccess }) => {
         
         // Check if user document exists and has correct role
         const userDoc = await getDoc(doc(db, "users", userCredential.user.uid));
-        if (!userDoc.exists() || userDoc.data().role !== role) {
-          console.log("User document missing or wrong role, updating...");
+        if (!userDoc.exists()) {
+          console.log("User document missing, creating with role:", role);
           await setDoc(doc(db, "users", userCredential.user.uid), {
             role: role,
             createdAt: serverTimestamp(),
             email: testEmail,
             displayName: role === 'analyst' ? 'SOC Analyst' : role === 'admin' ? 'SOC Manager' : 'Test Student'
-          }, { merge: true });
+          });
+        } else {
+          // User exists - check if role needs updating but don't overwrite other fields
+          const existingData = userDoc.data();
+          if (existingData.role !== role) {
+            console.log("User role mismatch, updating role only...");
+            await setDoc(doc(db, "users", userCredential.user.uid), {
+              role: role
+            }, { merge: true });
+          }
         }
         
         setEmail('');
@@ -112,13 +121,23 @@ const Login = ({ onLoginSuccess }) => {
             const userCredential = await signInWithEmailAndPassword(auth, testEmail, testPassword);
             console.log("Second login attempt successful:", userCredential.user.email);
             
-            // Ensure user document has correct role
-            await setDoc(doc(db, "users", userCredential.user.uid), {
-              role: role,
-              createdAt: serverTimestamp(),
-              email: testEmail,
-              displayName: role === 'analyst' ? 'SOC Analyst' : role === 'admin' ? 'SOC Manager' : 'Test Student'
-            }, { merge: true });
+            // Ensure user document has correct role - only update role if needed
+            const userDoc = await getDoc(doc(db, "users", userCredential.user.uid));
+            if (!userDoc.exists()) {
+              await setDoc(doc(db, "users", userCredential.user.uid), {
+                role: role,
+                createdAt: serverTimestamp(),
+                email: testEmail,
+                displayName: role === 'analyst' ? 'SOC Analyst' : role === 'admin' ? 'SOC Manager' : 'Test Student'
+              });
+            } else {
+              const existingData = userDoc.data();
+              if (existingData.role !== role) {
+                await setDoc(doc(db, "users", userCredential.user.uid), {
+                  role: role
+                }, { merge: true });
+              }
+            }
             
             setEmail('');
             setPassword('');
@@ -182,16 +201,28 @@ const Login = ({ onLoginSuccess }) => {
         
       } catch (createError) {
         if (createError.code === 'auth/email-already-in-use') {
-          // User exists, try to login and update role
+          // User exists, try to login and update role only if needed
           try {
             const userCredential = await signInWithEmailAndPassword(auth, testEmail, testPassword);
-            console.log("Admin login successful, updating role...");
+            console.log("Admin login successful, checking role...");
             
-            await setDoc(doc(db, "users", userCredential.user.uid), {
-              role: 'admin',
-              email: testEmail,
-              displayName: 'SOC Manager'
-            }, { merge: true });
+            const userDoc = await getDoc(doc(db, "users", userCredential.user.uid));
+            if (!userDoc.exists()) {
+              await setDoc(doc(db, "users", userCredential.user.uid), {
+                role: 'admin',
+                createdAt: serverTimestamp(),
+                email: testEmail,
+                displayName: 'SOC Manager'
+              });
+            } else {
+              const existingData = userDoc.data();
+              if (existingData.role !== 'admin') {
+                await setDoc(doc(db, "users", userCredential.user.uid), {
+                  role: 'admin',
+                  displayName: 'SOC Manager'
+                }, { merge: true });
+              }
+            }
             
             if (onLoginSuccess) {
               onLoginSuccess(userCredential.user);

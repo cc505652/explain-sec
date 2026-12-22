@@ -14,6 +14,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { auth, db } from "./firebase";
 import { onAuthStateChanged } from "firebase/auth";
+import { validateTransition } from "./utils/incidentStateGuard";
 
 export default function SOCManagerDashboard() {
   console.log("SOC MANAGER DASHBOARD MOUNTED");
@@ -47,6 +48,13 @@ export default function SOCManagerDashboard() {
     const issueSnap = await getDoc(issueRef);
     const issue = issueSnap.data();
     
+    // Step 3 — Integrate Guard Into Status Updates
+    const validation = validateTransition(issue.status, "resolved");
+    if (!validation.valid) {
+      alert(validation.error);
+      return;
+    }
+    
     if (issue.locked) {
       alert("Governance Locked. SOC Manager intervention required.");
       return;
@@ -54,12 +62,16 @@ export default function SOCManagerDashboard() {
     
     try {
       await updateDoc(doc(db, "issues", issueId), {
-        containmentApproved: true,
-        containmentDecisionBy: auth.currentUser?.uid,
-        containmentDecisionAt: serverTimestamp()
+        managerReviewStatus: "approved",
+        readyForManagerReview: false,
+        status: "resolved",
+        managerReviewBy: auth.currentUser?.uid,
+        managerReviewAt: serverTimestamp()
       });
+      alert("✅ Containment approved and incident resolved");
     } catch (err) {
       console.error("Containment approval failed:", err);
+      alert("Failed to approve containment");
     }
   };
 
@@ -76,36 +88,130 @@ export default function SOCManagerDashboard() {
     
     try {
       await updateDoc(doc(db, "issues", issueId), {
-        containmentApproved: false,
-        containmentRejected: true,
-        containmentDecisionBy: auth.currentUser?.uid,
-        containmentDecisionAt: serverTimestamp()
+        managerReviewStatus: "rejected",
+        readyForManagerReview: false,
+        status: "in_progress"
       });
+      alert("❌ Containment rejected and incident returned to in progress");
     } catch (err) {
       console.error("Containment rejection failed:", err);
+      alert("Failed to reject containment");
     }
   };
 
-  // ✅ NEW FUNCTION - Reopen Incident
-  const reopenIncident = async (issueId) => {
-    // Check if incident is governance locked
+  // ✅ NEW FUNCTIONS - Escalation Approval (STEP 3 & 4)
+  const approveEscalation = async (issueId) => {
+    // Get current issue data for validation
     const issueRef = doc(db, "issues", issueId);
     const issueSnap = await getDoc(issueRef);
     const issue = issueSnap.data();
     
-    if (issue.locked) {
-      alert("Governance Locked. SOC Manager intervention required.");
+    // Step 3 — Integrate Guard Into Status Updates
+    const validation = validateTransition(issue.status, "assigned");
+    if (!validation.valid) {
+      alert(validation.error);
+      return;
+    }
+    
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        // STEP 4 — Approve Escalation Logic (Fixed)
+        escalationApproved: true,
+        escalationApprovedBy: auth.currentUser?.uid,
+        escalationApprovedAt: serverTimestamp(),
+        
+        // Assign to IR Team
+        assignedTo: "IR Team",
+        assignedBy: auth.currentUser?.email,
+        
+        // Set governanceLock to false and status to in_progress
+        governanceLock: false,
+        status: "in_progress",
+        
+        statusHistory: arrayUnion({
+          status: "ESCALATION_APPROVED",
+          note: `Escalation approved by SOC Manager ${auth.currentUser?.email}`,
+          at: Timestamp.now()
+        })
+      });
+      alert("✅ Escalation approved and assigned to IR Team");
+    } catch (err) {
+      console.error("Escalation approval failed:", err);
+      alert("Failed to approve escalation");
+    }
+  };
+
+  // Step 6 — Add Reopen Incident Function
+  const reopenIncident = async (issueId) => {
+    // Get current issue data for validation
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+    
+    // Step 3 — Integrate Guard Into Status Updates
+    const validation = validateTransition(issue.status, "reopened");
+    if (!validation.valid) {
+      alert(validation.error);
       return;
     }
     
     try {
       await updateDoc(doc(db, "issues", issueId), {
         status: "reopened",
-        reopenedBy: auth.currentUser?.uid,
-        reopenedAt: serverTimestamp()
+        statusHistory: arrayUnion({
+          status: "REOPENED",
+          note: `Incident reopened by SOC Manager ${auth.currentUser?.email}`,
+          at: Timestamp.now()
+        }),
+        updatedAt: serverTimestamp()
       });
+      alert("✅ Incident reopened successfully");
     } catch (err) {
-      console.error("Reopen failed:", err);
+      console.error("Incident reopen failed:", err);
+      alert("Failed to reopen incident");
+    }
+  };
+
+  const denyEscalation = async (issueId) => {
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        // STEP 4 — Deny Escalation
+        escalationDenied: true,
+        escalationRequested: false,
+        escalationDeniedBy: auth.currentUser?.uid,
+        escalationDeniedAt: serverTimestamp(),
+        
+        statusHistory: arrayUnion({
+          status: "ESCALATION_DENIED",
+          note: `Escalation denied by SOC Manager ${auth.currentUser?.email}`,
+          at: Timestamp.now()
+        })
+      });
+      alert("❌ Escalation denied");
+    } catch (err) {
+      console.error("Escalation denial failed:", err);
+      alert("Failed to deny escalation");
+    }
+  };
+
+  const assignToSOC = async (issueId, team) => {
+    try {
+      await updateDoc(doc(db, "issues", issueId), {
+        // Assign SOC L2 Logic
+        assignedTo: team,
+        escalationRequested: false,
+        status: "assigned",
+        updatedAt: serverTimestamp(),
+        statusHistory: arrayUnion({
+          status: "ASSIGNED_TO_SOC",
+          note: `Assigned to ${team} by SOC Manager ${auth.currentUser?.email}`,
+          at: Timestamp.now()
+        })
+      });
+      alert(`✅ Incident assigned to ${team}`);
+    } catch (err) {
+      console.error("Assignment failed:", err);
+      alert("Failed to assign incident");
     }
   };
 
@@ -233,7 +339,7 @@ export default function SOCManagerDashboard() {
     }
   };
 
-  // 🔥 NEW FUNCTION - Escalate to IR
+  // 🔥 NEW FUNCTION - Escalate to IR (Fixed)
   const escalateToIR = async (issueId) => {
     // Check if incident is governance locked
     const issueRef = doc(db, "issues", issueId);
@@ -247,22 +353,26 @@ export default function SOCManagerDashboard() {
     
     try {
       await updateDoc(doc(db, "issues", issueId), {
+        // Create escalation request instead of direct assignment
+        escalationRequested: true,
+        escalationRequestedBy: auth.currentUser?.email,
+        escalationRequestedAt: serverTimestamp(),
+        escalationApproved: false,
+        
+        // Keep existing escalation fields for compatibility
         escalated: true,
         escalatedTo: "IR Team",
-        assignedTo: "IR Team",
-        assignedBy: "soc_manager",
-        containmentRequested: true,
-        containmentRequestedAt: Timestamp.now(),
-        status: "assigned",
-        updatedAt: Timestamp.now(),
+        status: "escalation_pending",
+        updatedAt: serverTimestamp(),
         statusHistory: arrayUnion({
-          status: "MANAGER_ACTION",
-          note: "Escalated to IR Team by SOC Manager",
+          status: "ESCALATION_REQUESTED",
+          note: `Escalation to IR requested by SOC Manager ${auth.currentUser?.email}`,
           at: Timestamp.now()
         })
       });
+      alert("🚨 Escalation request submitted to SOC Manager for approval");
     } catch (err) {
-      console.error("IR escalation failed:", err);
+      console.error("Escalation failed:", err);
     }
   };
 
@@ -409,14 +519,22 @@ export default function SOCManagerDashboard() {
     });
   }, [issues]);
 
-  // 🛡️ Containment Queue
+  // 🛡️ STEP 6 — Containment Queue (Fixed)
   const containmentQueue = useMemo(() => {
-    return issues.filter(i => i.containmentRequested && !i.containmentActionTaken && !i.isDeleted);
+    return issues.filter(i => 
+      i.readyForManagerReview === true && !i.isDeleted
+    );
   }, [issues]);
 
-  // ⚡ Escalation Monitor
-  const escalatedIncidents = useMemo(() => {
-    return issues.filter(i => i.escalated && !i.isDeleted);
+  // 🚨 STEP 2 — Manager Escalation Queue (Fixed)
+  const escalationQueue = useMemo(() => {
+    return issues.filter(i => 
+      // STEP 3 — Only show escalation requests
+      i.escalationRequested === true && 
+      i.escalationApproved === false && 
+      !i.escalationDenied &&
+      !i.isDeleted
+    );
   }, [issues]);
 
   // 🎯 SLA Risk Monitor
@@ -476,20 +594,22 @@ export default function SOCManagerDashboard() {
   const handleEscalateIR = async (id) => {
     const ref = doc(db, "issues", id);
     await updateDoc(ref, {
+      escalationRequested: true,
+      escalationRequestedBy: auth.currentUser?.email,
+      escalationRequestedAt: serverTimestamp(),
+      escalationApproved: false,
+      
       escalated: true,
       escalatedTo: "IR Team",
-      assignedTo: "IR Team",
-      assignedBy: "soc_manager",
-      containmentRequested: true,
-      containmentRequestedAt: Timestamp.now(),
-      status: "assigned",
-      updatedAt: Timestamp.now(),
+      status: "escalation_pending",
+      updatedAt: serverTimestamp(),
       statusHistory: arrayUnion({
-        status: "MANAGER_ACTION",
-        note: "Escalated to IR Team by SOC Manager",
+        status: "ESCALATION_REQUESTED",
+        note: `Escalation to IR requested by SOC Manager ${auth.currentUser?.email}`,
         at: Timestamp.now()
       })
     });
+    alert("🚨 Escalation request submitted to SOC Manager for approval");
   };
 
   const handleThreatHunt = async (id) => {
@@ -950,9 +1070,23 @@ export default function SOCManagerDashboard() {
               }}>
                 <div style={{ color: "#fff", fontWeight: "bold", marginBottom: "8px" }}>
                   {incident.title}
+                  {incident.readyForManagerReview && (
+                    <span style={{
+                      background: "#8b5cf6",
+                      color: "white",
+                      padding: "4px 10px",
+                      borderRadius: "6px",
+                      fontSize: "12px",
+                      marginLeft: "10px"
+                    }}>
+                      🔍 Ready for Review
+                    </span>
+                  )}
                 </div>
-                <div style={{ color: "#aaa", fontSize: "12px", marginBottom: "12px" }}>
-                  Requested: {incident.containmentRequestedAt?.toDate?.()?.toLocaleString() || "Unknown"}
+                <div style={{ color: "#aaa", fontSize: "12px", marginBottom: "8px" }}>
+                  <div>Action Taken: {incident.containmentActionTaken || "Unknown"}</div>
+                  <div>Completed At: {incident.containmentCompletedAt?.toDate?.()?.toLocaleString() || "Unknown"}</div>
+                  <div>Assigned To: {incident.assignedTo || "Unknown"}</div>
                 </div>
                 <div style={{ display: "flex", gap: "8px" }}>
                   <button 
@@ -992,16 +1126,16 @@ export default function SOCManagerDashboard() {
         )}
       </div>
 
-      {/* 5. Live Escalation Monitor */}
+      {/* 4.5 - 🚨 Escalation Approval Queue */}
       <div style={glassPanel}>
-        <h2 style={{ color: "#fff", marginBottom: "20px" }}>⚡ Live Escalation Monitor</h2>
-        {escalatedIncidents.length === 0 ? (
+        <h2 style={{ color: "#fff", marginBottom: "20px" }}>🚨 Escalation Approval Queue</h2>
+        {escalationQueue.length === 0 ? (
           <div style={{ color: "#aaa", textAlign: "center", padding: "20px" }}>
-            No escalated incidents
+            No escalation requests pending approval
           </div>
         ) : (
           <div style={{ display: "grid", gap: "12px" }}>
-            {escalatedIncidents.map((incident) => (
+            {escalationQueue.map((incident) => (
               <div key={incident.id} style={{
                 background: "rgba(255,255,255,0.05)",
                 padding: "12px",
@@ -1010,67 +1144,48 @@ export default function SOCManagerDashboard() {
               }}>
                 <div style={{ color: "#fff", fontWeight: "bold", marginBottom: "8px" }}>
                   {incident.title}
-                  {incident.locked && (
-                    <span style={{
-                      background:"#ef4444",
-                      color:"white",
-                      padding:"4px 10px",
-                      borderRadius:"6px",
-                      fontSize:"12px",
-                      marginLeft:"10px"
-                    }}>
-                      🔒 Governance Locked
-                    </span>
-                  )}
+                  <span style={{
+                    background: "#f59e0b",
+                    color: "white",
+                    padding: "4px 10px",
+                    borderRadius: "6px",
+                    fontSize: "12px",
+                    marginLeft: "10px"
+                  }}>
+                    🚨 Escalation Requested
+                  </span>
                 </div>
-                <div style={{ color: "#aaa", fontSize: "12px", marginBottom: "12px" }}>
-                  Escalated: {incident.escalatedAt?.toDate?.()?.toLocaleString() || "Unknown"}
+                <div style={{ color: "#aaa", fontSize: "12px", marginBottom: "8px" }}>
+                  <div>Severity: {incident.severity || "Unknown"}</div>
+                  <div>Requested by: {incident.escalationRequestedBy || "Unknown"}</div>
+                  <div>Requested at: {incident.escalationRequestedAt?.toDate?.()?.toLocaleString() || "Unknown"}</div>
                 </div>
                 <div style={{ display: "flex", gap: "8px" }}>
-                  <button 
-                    disabled={!authorized}
-                    title={!authorized ? "Incident locked by SOC Manager" : ""}
-                    style={{ 
-                      padding: "6px 12px", 
-                      borderRadius: "4px", 
-                      background: "var(--primary)", 
-                      color: "#fff", 
-                      opacity: !authorized ? 0.4 : 1,
-                      cursor: !authorized ? "not-allowed" : "pointer"
+                  <button
+                    onClick={() => approveEscalation(incident.id)}
+                    style={{
+                      padding: "6px 12px",
+                      borderRadius: "4px",
+                      background: "#4ade80",
+                      color: "#fff",
+                      border: "none",
+                      cursor: "pointer"
                     }}
-                    onClick={() => acceptEscalation(incident.id)}
                   >
-                    Accept Escalation
+                    ✅ Approve Escalation
                   </button>
-                  <button 
-                    disabled={!authorized}
-                    title={!authorized ? "Incident locked by SOC Manager" : ""}
-                    style={{ 
-                      padding: "6px 12px", 
-                      borderRadius: "4px", 
-                      background: "rgba(59,130,246,0.2)", 
-                      color: "#fff", 
-                      opacity: !authorized ? 0.4 : 1,
-                      cursor: !authorized ? "not-allowed" : "pointer"
+                  <button
+                    onClick={() => denyEscalation(incident.id)}
+                    style={{
+                      padding: "6px 12px",
+                      borderRadius: "4px",
+                      background: "#ef4444",
+                      color: "#fff",
+                      border: "none",
+                      cursor: "pointer"
                     }}
-                    onClick={() => assignToSOC(incident.id, "SOC L2")}
                   >
-                    Assign SOC L2
-                  </button>
-                  <button 
-                    disabled={!authorized}
-                    title={!authorized ? "Incident locked by SOC Manager" : ""}
-                    style={{ 
-                      padding: "6px 12px", 
-                      borderRadius: "4px", 
-                      background: "rgba(139,92,246,0.2)", 
-                      color: "#fff", 
-                      opacity: !authorized ? 0.4 : 1,
-                      cursor: !authorized ? "not-allowed" : "pointer"
-                    }}
-                    onClick={() => assignToSOC(incident.id, "IR Team")}
-                  >
-                    Assign IR Team
+                    ❌ Deny Escalation
                   </button>
                 </div>
               </div>
