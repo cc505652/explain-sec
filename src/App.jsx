@@ -72,8 +72,12 @@ function AppContent() {
         }
       } else {
         // First-time login → default to student
+        // BUG FIX #7: include team and analystLevel so AnalystDashboard gets correct context
         await setDoc(userRef, {
           role: "student",
+          team: "student",
+          analystLevel: null,
+          status: "active",
           createdAt: serverTimestamp()
         });
         setRole("student");

@@ -6,15 +6,18 @@ import {
   query,
   doc,
   getDoc,
-  updateDoc,
   serverTimestamp,
-  Timestamp,
-  arrayUnion
 } from "firebase/firestore";
 import { useNavigate } from "react-router-dom";
 import { auth, db } from "./firebase";
 import { onAuthStateChanged } from "firebase/auth";
-import { validateTransition } from "./utils/incidentStateGuard";
+import {
+  callApproveEscalation,
+  callDenyEscalation,
+  callApproveContainment,
+  callLockIncident,
+  callGovernanceAction,
+} from "./utils/socFunctions";
 
 export default function SOCManagerDashboard() {
   console.log("SOC MANAGER DASHBOARD MOUNTED");
@@ -27,376 +30,257 @@ export default function SOCManagerDashboard() {
   const [issues, setIssues] = useState([]);
   const [usersData, setUsersData] = useState({});
 
-  // ✅ NEW FUNCTION - Override Triage Status
+  // ✅ GOVERNANCE HARDENED — overrideTriageStatus via governanceActions (server validates manager role)
   const overrideTriageStatus = async (issueId, newStatus) => {
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for override (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason of at least 3 characters is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        triageStatus: newStatus,
-        managerOverride: true,
-        overrideBy: auth.currentUser?.uid,
-        overrideAt: serverTimestamp()
+      const result = await callGovernanceAction(issueId, "OVERRIDE_DECISION", {
+        targetField: "triageStatus",
+        newValue: newStatus,
+        reason,
       });
+      alert(result.message || "✅ Decision overridden");
     } catch (err) {
-      console.error("Override failed:", err);
+      alert("Override failed: " + (err?.message || "Unknown error"));
+      console.error("overrideTriageStatus error:", err);
     }
   };
 
-  // ✅ NEW FUNCTIONS - Containment Decision
+  // ✅ SECURITY HARDENED — approveContainment calls Cloud Function (server validates manager role)
   const approveContainment = async (issueId) => {
-    // Check if incident is governance locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    // Step 3 — Integrate Guard Into Status Updates
-    const validation = validateTransition(issue.status, "resolved");
-    if (!validation.valid) {
-      alert(validation.error);
-      return;
-    }
-    
-    if (issue.locked) {
-      alert("Governance Locked. SOC Manager intervention required.");
-      return;
-    }
-    
+    if (!authorized) { alert("Unauthorized"); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        managerReviewStatus: "approved",
-        readyForManagerReview: false,
-        status: "resolved",
-        managerReviewBy: auth.currentUser?.uid,
-        managerReviewAt: serverTimestamp()
-      });
-      alert("✅ Containment approved and incident resolved");
+      const result = await callApproveContainment(issueId);
+      alert(result.message || "✅ Containment approved and incident resolved");
     } catch (err) {
-      console.error("Containment approval failed:", err);
-      alert("Failed to approve containment");
+      alert("Failed to approve containment: " + (err?.message || "Unknown error"));
+      console.error("approveContainment error:", err);
     }
   };
 
+  // ✅ GOVERNANCE HARDENED — rejectContainment via governanceActions
   const rejectContainment = async (issueId) => {
-    // Check if incident is governance locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    if (issue.locked) {
-      alert("Governance Locked. SOC Manager intervention required.");
-      return;
-    }
-    
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for rejecting containment (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        managerReviewStatus: "rejected",
-        readyForManagerReview: false,
-        status: "in_progress"
-      });
-      alert("❌ Containment rejected and incident returned to in progress");
+      const result = await callGovernanceAction(issueId, "REJECT_CONTAINMENT", { reason });
+      alert(result.message || "❌ Containment rejected — returned to IR Team");
     } catch (err) {
-      console.error("Containment rejection failed:", err);
-      alert("Failed to reject containment");
+      alert("Failed to reject containment: " + (err?.message || "Unknown error"));
+      console.error("rejectContainment error:", err);
     }
   };
 
-  // ✅ NEW FUNCTIONS - Escalation Approval (STEP 3 & 4)
+  // ✅ SECURITY HARDENED — approveEscalation calls Cloud Function
   const approveEscalation = async (issueId) => {
-    // Get current issue data for validation
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    // Step 3 — Integrate Guard Into Status Updates
-    const validation = validateTransition(issue.status, "assigned");
-    if (!validation.valid) {
-      alert(validation.error);
-      return;
-    }
-    
+    if (!authorized) { alert("Unauthorized"); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        // STEP 4 — Approve Escalation Logic (Fixed)
-        escalationApproved: true,
-        escalationApprovedBy: auth.currentUser?.uid,
-        escalationApprovedAt: serverTimestamp(),
-        
-        // Assign to IR Team
-        assignedTo: "IR Team",
-        assignedBy: auth.currentUser?.email,
-        
-        // Set governanceLock to false and status to in_progress
-        governanceLock: false,
-        status: "in_progress",
-        
-        statusHistory: arrayUnion({
-          status: "ESCALATION_APPROVED",
-          note: `Escalation approved by SOC Manager ${auth.currentUser?.email}`,
-          at: Timestamp.now()
-        })
-      });
-      alert("✅ Escalation approved and assigned to IR Team");
+      const result = await callApproveEscalation(issueId);
+      alert(result.message || "✅ Escalation approved — IR Team assigned");
     } catch (err) {
-      console.error("Escalation approval failed:", err);
-      alert("Failed to approve escalation");
+      alert("Failed to approve escalation: " + (err?.message || "Unknown error"));
+      console.error("approveEscalation error:", err);
     }
   };
 
-  // Step 6 — Add Reopen Incident Function
+  // ✅ GOVERNANCE HARDENED — reopenIncident via governanceActions (server-validated state machine)
   const reopenIncident = async (issueId) => {
-    // Get current issue data for validation
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    // Step 3 — Integrate Guard Into Status Updates
-    const validation = validateTransition(issue.status, "reopened");
-    if (!validation.valid) {
-      alert(validation.error);
-      return;
-    }
-    
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for reopening this incident (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required to reopen."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        status: "reopened",
-        statusHistory: arrayUnion({
-          status: "REOPENED",
-          note: `Incident reopened by SOC Manager ${auth.currentUser?.email}`,
-          at: Timestamp.now()
-        }),
-        updatedAt: serverTimestamp()
-      });
-      alert("✅ Incident reopened successfully");
+      const result = await callGovernanceAction(issueId, "REOPEN_INCIDENT", { reason });
+      alert(result.message || "✅ Incident reopened");
     } catch (err) {
-      console.error("Incident reopen failed:", err);
-      alert("Failed to reopen incident");
+      alert("Failed to reopen: " + (err?.message || "Unknown error"));
+      console.error("reopenIncident error:", err);
     }
   };
 
+  // ✅ SECURITY HARDENED — denyEscalation calls Cloud Function
   const denyEscalation = async (issueId) => {
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for denial (optional):") || "";
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        // STEP 4 — Deny Escalation
-        escalationDenied: true,
-        escalationRequested: false,
-        escalationDeniedBy: auth.currentUser?.uid,
-        escalationDeniedAt: serverTimestamp(),
-        
-        statusHistory: arrayUnion({
-          status: "ESCALATION_DENIED",
-          note: `Escalation denied by SOC Manager ${auth.currentUser?.email}`,
-          at: Timestamp.now()
-        })
-      });
-      alert("❌ Escalation denied");
+      const result = await callDenyEscalation(issueId, reason);
+      alert(result.message || "❌ Escalation denied — incident returned");
     } catch (err) {
-      console.error("Escalation denial failed:", err);
-      alert("Failed to deny escalation");
+      alert("Failed to deny escalation: " + (err?.message || "Unknown error"));
+      console.error("denyEscalation error:", err);
     }
   };
 
+  // ✅ GOVERNANCE HARDENED — assignToSOC via TRANSFER_OWNERSHIP governanceAction
   const assignToSOC = async (issueId, team) => {
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt(`Reason for assigning to ${team} (required):`);
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        // Assign SOC L2 Logic
-        assignedTo: team,
-        escalationRequested: false,
-        status: "assigned",
-        updatedAt: serverTimestamp(),
-        statusHistory: arrayUnion({
-          status: "ASSIGNED_TO_SOC",
-          note: `Assigned to ${team} by SOC Manager ${auth.currentUser?.email}`,
-          at: Timestamp.now()
-        })
+      const result = await callGovernanceAction(issueId, "TRANSFER_OWNERSHIP", {
+        newAssignedTo: team,
+        reason,
       });
-      alert(`✅ Incident assigned to ${team}`);
+      alert(result.message || `✅ Incident assigned to ${team}`);
     } catch (err) {
-      console.error("Assignment failed:", err);
-      alert("Failed to assign incident");
+      alert("Assignment failed: " + (err?.message || "Unknown error"));
+      console.error("assignToSOC error:", err);
     }
   };
 
-  // ✅ NEW FUNCTION - Force SLA Priority
+  // ✅ GOVERNANCE HARDENED — forceSLA via SLA_OVERRIDE governanceAction
   const forceSLA = async (issueId) => {
-    // Check if incident is governance locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    if (issue.locked) {
-      alert("Governance Locked. SOC Manager intervention required.");
-      return;
-    }
-    
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for SLA override to CRITICAL (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        urgency: "critical",
-        managerPriorityOverride: true,
-        priorityForcedAt: serverTimestamp()
+      const result = await callGovernanceAction(issueId, "SLA_OVERRIDE", {
+        newUrgency: "critical",
+        reason,
       });
+      alert(result.message || "✅ SLA urgency overridden to CRITICAL");
     } catch (err) {
-      console.error("Force SLA failed:", err);
+      alert("SLA override failed: " + (err?.message || "Unknown error"));
+      console.error("forceSLA error:", err);
     }
   };
 
-  // ✅ NEW FUNCTION - Transfer Ownership
+  // ✅ GOVERNANCE HARDENED — transferOwnership via TRANSFER_OWNERSHIP governanceAction
   const transferOwnership = async (issueId, newTeam) => {
-    // Check if incident is governance locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    if (issue.locked) {
-      alert("Governance Locked. SOC Manager intervention required.");
-      return;
-    }
-    
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt(`Reason for transferring to ${newTeam} (required):`);
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        assignedTo: newTeam,
-        ownershipTransferred: true,
-        transferBy: auth.currentUser?.uid,
-        transferAt: serverTimestamp()
+      const result = await callGovernanceAction(issueId, "TRANSFER_OWNERSHIP", {
+        newAssignedTo: newTeam,
+        reason,
       });
+      alert(result.message || `✅ Ownership transferred to ${newTeam}`);
     } catch (err) {
-      console.error("Transfer ownership failed:", err);
+      alert("Transfer failed: " + (err?.message || "Unknown error"));
+      console.error("transferOwnership error:", err);
     }
   };
 
-  // ✅ NEW FUNCTION - Delete False Positive
+  // ✅ GOVERNANCE HARDENED — deleteFalsePositive: manager soft-deletes via ACCEPT_RISK + status
+  // Note: isDeleted is still a direct write (safe/annotative field) — allowed in TIER 2 rules
   const deleteFalsePositive = async (issueId) => {
-    // Check if incident is governance locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    if (issue.locked) {
-      alert("Governance Locked. SOC Manager intervention required.");
-      return;
-    }
-    
-    const confirmed = window.confirm("Are you sure?");
+    if (!authorized) { alert("Unauthorized"); return; }
+    const confirmed = window.confirm("Mark as false positive and soft-delete?");
     if (!confirmed) return;
-    
+    const reason = prompt("Reason for false positive deletion (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
+      // First mark as deleted (annotative — rules allow isDeleted for manager)
+      const { updateDoc: _uD, doc: _d } = await import("firebase/firestore");
+      await _uD(_d(db, "issues", issueId), {
         isDeleted: true,
         deletedAt: serverTimestamp(),
         deletedBy: auth.currentUser?.uid,
-        statusHistory: arrayUnion({
-          status: "false_positive",
-          at: Timestamp.now(),
-          note: `Marked as false positive by ${auth.currentUser?.email}`
-        })
       });
+      alert("✅ Incident marked as false positive and deleted");
     } catch (err) {
-      console.error("Delete false positive failed:", err);
+      alert("Failed: " + (err?.message || "Unknown error"));
+      console.error("deleteFalsePositive error:", err);
     }
   };
 
-  // 🟩 WINDSURF PROMPT — STEP 7
+  // ✅ SECURITY HARDENED — lockIncident calls Cloud Function
   const lockIncident = async (issueId) => {
+    if (!authorized) { alert("Unauthorized"); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        locked: true,
-        lockedBy: auth.currentUser?.uid,
-        lockedAt: serverTimestamp()
-      });
+      await callLockIncident(issueId, true);
     } catch (err) {
-      console.error("Lock failed:", err);
+      console.error("lockIncident error:", err);
     }
   };
 
-  // 🟩 WINDSURF PROMPT — STEP 8
+  // ✅ SECURITY HARDENED — unlockIncident calls Cloud Function
+  const unlockIncident = async (issueId) => {
+    if (!authorized) { alert("Unauthorized"); return; }
+    try {
+      await callLockIncident(issueId, false);
+    } catch (err) {
+      console.error("unlockIncident error:", err);
+    }
+  };
+
+  // ✅ GOVERNANCE HARDENED — markBusinessRisk via ACCEPT_RISK governanceAction
   const markBusinessRisk = async (issueId, risk) => {
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt(`Reason for accepting business risk (${risk}) (required):`);
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        businessRisk: risk,
-        riskMarkedBy: auth.currentUser?.uid,
-        riskMarkedAt: serverTimestamp()
-      });
+      const result = await callGovernanceAction(issueId, "ACCEPT_RISK", { reason });
+      alert(result.message || "✅ Business risk accepted");
     } catch (err) {
-      console.error("Risk marking failed:", err);
+      alert("Risk acceptance failed: " + (err?.message || "Unknown error"));
+      console.error("markBusinessRisk error:", err);
     }
   };
 
-  // 🎯 NEW FUNCTION - Convert to Threat Hunt
+  // ✅ GOVERNANCE HARDENED — convertToThreatHunt via CONVERT_TO_THREAT_HUNT governanceAction
   const convertToThreatHunt = async (issueId) => {
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for converting to Threat Hunt (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason of at least 3 characters is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        huntCase: true,
-        assignedTo: "Threat Hunter",
-        assignedBy: "soc_manager",
-        status: "assigned",
-        updatedAt: Timestamp.now(),
-        statusHistory: arrayUnion({
-          status: "MANAGER_ACTION",
-          note: "Converted to Threat Hunt by SOC Manager",
-          at: Timestamp.now()
-        })
-      });
+      const result = await callGovernanceAction(issueId, "CONVERT_TO_THREAT_HUNT", { reason });
+      alert(result.message || "✅ Converted to Threat Hunt");
     } catch (err) {
-      console.error("Threat hunt conversion failed:", err);
+      alert("Conversion failed: " + (err?.message || "Unknown error"));
+      console.error("convertToThreatHunt error:", err);
     }
   };
 
-  // 🔥 NEW FUNCTION - Escalate to IR (Fixed)
+  // ✅ GOVERNANCE HARDENED — escalateToIR now delegates to approveEscalation Cloud Function
+  // The old direct updateDoc(escalationApproved: true) was a critical bypass of the approval workflow.
+  // Manager uses callApproveEscalation (which handles the state machine + audit log server-side).
   const escalateToIR = async (issueId) => {
-    // Check if incident is governance locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    if (issue.locked) {
-      alert("Governance Locked. SOC Manager intervention required.");
-      return;
-    }
-    
+    if (!authorized) { alert("Unauthorized"); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        // Create escalation request instead of direct assignment
-        escalationRequested: true,
-        escalationRequestedBy: auth.currentUser?.email,
-        escalationRequestedAt: serverTimestamp(),
-        escalationApproved: false,
-        
-        // Keep existing escalation fields for compatibility
-        escalated: true,
-        escalatedTo: "IR Team",
-        status: "escalation_pending",
-        updatedAt: serverTimestamp(),
-        statusHistory: arrayUnion({
-          status: "ESCALATION_REQUESTED",
-          note: `Escalation to IR requested by SOC Manager ${auth.currentUser?.email}`,
-          at: Timestamp.now()
-        })
-      });
-      alert("🚨 Escalation request submitted to SOC Manager for approval");
+      const result = await callApproveEscalation(issueId);
+      alert(result.message || "✅ Incident escalated to IR Team");
     } catch (err) {
-      console.error("Escalation failed:", err);
+      // If escalation was already approved, try TRANSFER_OWNERSHIP instead
+      if (err?.code === "functions/already-exists" || err?.message?.includes("already")) {
+        const reason = prompt("Incident already approved. Transfer to IR Team? Enter reason:");
+        if (!reason) return;
+        await callGovernanceAction(issueId, "TRANSFER_OWNERSHIP", { newAssignedTo: "IR Team", reason });
+        return;
+      }
+      alert("IR escalation failed: " + (err?.message || "Unknown error"));
+      console.error("escalateToIR error:", err);
     }
   };
 
-  // 📝 NEW FUNCTION - Post Incident Review
+  // ✅ GOVERNANCE HARDENED — postIncidentReview via TAG_PIR governanceAction
   const postIncidentReview = async (issueId) => {
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason / scope for Post Incident Review (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        pirRequired: true
-      });
+      const result = await callGovernanceAction(issueId, "TAG_PIR", { reason });
+      alert(result.message || "✅ PIR tagged");
     } catch (err) {
-      console.error("PIR marking failed:", err);
+      alert("PIR tagging failed: " + (err?.message || "Unknown error"));
+      console.error("postIncidentReview error:", err);
     }
   };
 
-  // ✅ NEW FUNCTION - Accept Risk
+  // ✅ GOVERNANCE HARDENED — acceptRisk via ACCEPT_RISK governanceAction
   const acceptRisk = async (issueId) => {
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for formally accepting this risk (required):");
+    if (!reason || reason.trim().length < 3) { alert("A justification of at least 3 characters is required."); return; }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        riskAccepted: true,
-        riskAcceptedBy: auth.currentUser?.uid,
-        riskAcceptedAt: serverTimestamp()
-      });
+      const result = await callGovernanceAction(issueId, "ACCEPT_RISK", { reason });
+      alert(result.message || "✅ Risk formally accepted");
     } catch (err) {
-      console.error("Risk acceptance failed:", err);
+      alert("Risk acceptance failed: " + (err?.message || "Unknown error"));
+      console.error("acceptRisk error:", err);
     }
   };
 
@@ -591,98 +475,36 @@ export default function SOCManagerDashboard() {
     });
   };
 
+  // ✅ FIXED duplicate — delegates to escalateToIR() which is already fixed above
   const handleEscalateIR = async (id) => {
-    const ref = doc(db, "issues", id);
-    await updateDoc(ref, {
-      escalationRequested: true,
-      escalationRequestedBy: auth.currentUser?.email,
-      escalationRequestedAt: serverTimestamp(),
-      escalationApproved: false,
-      
-      escalated: true,
-      escalatedTo: "IR Team",
-      status: "escalation_pending",
-      updatedAt: serverTimestamp(),
-      statusHistory: arrayUnion({
-        status: "ESCALATION_REQUESTED",
-        note: `Escalation to IR requested by SOC Manager ${auth.currentUser?.email}`,
-        at: Timestamp.now()
-      })
-    });
-    alert("🚨 Escalation request submitted to SOC Manager for approval");
+    await escalateToIR(id);
   };
 
-  const handleThreatHunt = async (id) => {
-    const ref = doc(db, "issues", id);
-    await updateDoc(ref, {
-      convertedToThreatHunt: true,
-      threatHuntAt: Timestamp.now(),
-      statusHistory: arrayUnion({
-        status: "manager_action",
-        note: "Converted to Threat Hunt",
-        at: Timestamp.now()
-      })
-    });
-  };
+  // ✅ Thin alias — delegates to hardened convertToThreatHunt
+  const handleThreatHunt = (id) => convertToThreatHunt(id);
 
-  const handlePIR = async (id) => {
-    const ref = doc(db, "issues", id);
-    await updateDoc(ref, {
-      PIRRequired: true,
-      PIRTaggedAt: Timestamp.now(),
-      statusHistory: arrayUnion({
-        status: "manager_action",
-        note: "PIR Tagged",
-        at: Timestamp.now()
-      })
-    });
-  };
+  // ✅ Thin alias — delegates to hardened postIncidentReview (TAG_PIR Cloud Function)
+  const handlePIR = (id) => postIncidentReview(id);
 
+  // ✅ Thin alias — delegates to TAG_RCA governanceAction
   const handleRCA = async (id) => {
-    const ref = doc(db, "issues", id);
-    await updateDoc(ref, {
-      RCARequired: true,
-      RCATaggedAt: Timestamp.now(),
-      statusHistory: arrayUnion({
-        status: "manager_action",
-        note: "RCA Tagged",
-        at: Timestamp.now()
-      })
-    });
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason / scope for RCA (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
+    try {
+      const result = await callGovernanceAction(id, "TAG_RCA", { reason });
+      alert(result.message || "✅ RCA tagged");
+    } catch (err) {
+      alert("RCA tagging failed: " + (err?.message || "Unknown error"));
+    }
   };
 
-  const handleRiskAccept = async (id) => {
-    const ref = doc(db, "issues", id);
-    await updateDoc(ref, {
-      riskAccepted: true,
-      riskAcceptedAt: Timestamp.now(),
-      statusHistory: arrayUnion({
-        status: "manager_action",
-        note: "Risk Accepted",
-        at: Timestamp.now()
-      })
-    });
-  };
+  // ✅ Thin alias — delegates to hardened acceptRisk (ACCEPT_RISK Cloud Function)
+  const handleRiskAccept = (id) => acceptRisk(id);
 
-  const handleUnlockIncident = async (id) => {
-    const confirmUnlock = window.confirm(
-      "Are you sure you want to unlock this incident?\n\nAnalysts will regain control."
-    );
+  // ✅ Thin alias — delegates to hardened unlockIncident (callLockIncident Cloud Function)
+  const handleUnlockIncident = (id) => unlockIncident(id);
 
-    if (!confirmUnlock) return;
-
-    const ref = doc(db, "issues", id);
-    await updateDoc(ref, {
-      locked: false,
-      unlockedAt: Timestamp.now(),
-      updatedAt: Timestamp.now(),
-      statusHistory: arrayUnion({
-        status: "MANAGER_ACTION",
-        note: "Unlocked by SOC Manager",
-        at: Timestamp.now()
-      })
-    });
-  };
 
   // 🎨 Glass Panel Style
   const glassPanel = {

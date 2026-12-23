@@ -1,56 +1,93 @@
 // Incident State Machine Guard for SOC Platform
 // Prevents illegal workflow transitions
 
-// Step 1 — Create Incident State Map
+// ─── COMPLETE INCIDENT LIFECYCLE ───────────────────────────────────────────
+// open → in_progress → confirmed_threat → escalation_pending
+//       ↓                                         ↓
+//   false_positive                       escalation_approved
+//       ↓                                         ↓
+//    resolved                            ir_in_progress
+//                                                 ↓
+//                                     containment_pending
+//                                                 ↓
+//                                     containment_approved (= "contained")
+//                                                 ↓
+//                                             resolved
+//                                             ↓
+//                                          reopened
+// ───────────────────────────────────────────────────────────────────────────
+
 export const INCIDENT_TRANSITIONS = {
 
   open: [
     "in_progress",
-    "in_review",
-    "false_positive",
-    "assigned"
-  ],
-
-  in_progress: [
-    "in_review",
-    "confirmed_threat",
-    "false_positive",
-    "assigned"
-  ],
-
-  in_review: [
-    "confirmed_threat",
-    "false_positive",
-    "assigned"
-  ],
-
-  confirmed_threat: [
     "assigned",
-    "escalation_pending",
-    "in_progress"
+    "false_positive"
   ],
 
   assigned: [
     "in_progress",
-    "in_review",
-    "confirmed_threat",
+    "open",
+    "false_positive",
     "escalation_pending",
-    "false_positive"
+    "confirmed_threat"
+  ],
+
+  in_progress: [
+    "confirmed_threat",
+    "false_positive",
+    "assigned",
+    "escalation_pending",
+    "containment_pending"
+  ],
+
+  confirmed_threat: [
+    "escalation_pending",
+    "in_progress",
+    "false_positive",
+    "assigned"
   ],
 
   escalation_pending: [
-    "assigned",
+    "escalation_approved",   // Manager approves → IR assigned
+    "in_progress",           // Manager denies → back to investigation
+    "confirmed_threat",      // Alternative denial path
+    "assigned"               // Reassign without escalation
+  ],
+
+  escalation_approved: [
+    "ir_in_progress",
+    "containment_pending",
+    "in_progress"            // IR fallback
+  ],
+
+  // Alias for "assigned to IR Team post-approval"
+  ir_in_progress: [
+    "containment_pending",
+    "in_progress"
+  ],
+
+  containment_pending: [
+    "contained",
+    "containment_approved",  // alias
+    "in_progress"            // IR returns if containment fails
+  ],
+
+  contained: [
+    "resolved",
+    "in_progress"            // Re-investigate if containment insufficient
+  ],
+
+  // alias — manager "approves containment" = incident moves to resolved
+  containment_approved: [
+    "resolved",
     "in_progress"
   ],
 
   false_positive: [
     "resolved",
-    "reopened"
-  ],
-
-  contained: [
-    "resolved",
-    "in_progress"
+    "reopened",
+    "open"                   // allow reopening false positives
   ],
 
   resolved: [
@@ -58,114 +95,174 @@ export const INCIDENT_TRANSITIONS = {
   ],
 
   reopened: [
+    "open",
     "in_progress",
     "assigned"
+  ],
+
+  // Legacy compatibility: "in_review" was used in older code
+  in_review: [
+    "confirmed_threat",
+    "false_positive",
+    "assigned",
+    "in_progress"
   ]
 
-}
+};
 
-// Step 2 — Create Guard Function
+// ── Guard Function ───────────────────────────────────────────────────────────
 export function isValidTransition(currentStatus, nextStatus) {
+  // Same-state is always valid (idempotent writes)
+  if (currentStatus === nextStatus) return true;
+
   const allowed = INCIDENT_TRANSITIONS[currentStatus];
-  
   if (!allowed) return false;
-  
+
   return allowed.includes(nextStatus);
 }
 
-// Step 3 — Role-based Action Validation
+// ── Role-Based Action Validation ─────────────────────────────────────────────
 export function canPerformAction(userRole, currentStatus, action) {
   const rolePermissions = {
     L1: {
       allowedTransitions: {
-        "open": ["in_progress"],
-        "in_progress": ["confirmed_threat", "false_positive"]
+        open: ["in_progress", "assigned"],
+        assigned: ["in_progress", "confirmed_threat", "false_positive"],
+        in_progress: ["confirmed_threat", "false_positive"]
       },
-      allowedActions: ["start_investigation", "confirm_threat", "mark_false_positive"]
+      allowedActions: ["start_investigation", "start_triage", "confirm_threat", "mark_false_positive", "escalate_to_l2", "add_note"]
     },
     L2: {
       allowedTransitions: {
-        "confirmed_threat": ["escalation_pending", "in_progress"]
+        assigned: ["in_progress", "confirmed_threat", "escalation_pending"],
+        in_progress: ["confirmed_threat", "escalation_pending", "false_positive"],
+        confirmed_threat: ["escalation_pending", "in_progress"]
       },
-      allowedActions: ["request_escalation", "continue_investigation"]
+      allowedActions: ["request_escalation", "continue_investigation", "confirm_threat", "mark_false_positive", "escalate_to_ir", "add_note", "adjust_severity"]
     },
     MANAGER: {
       allowedTransitions: {
-        "escalation_pending": ["assigned", "in_progress"],
-        "contained": ["resolved", "in_progress"]
+        escalation_pending: ["escalation_approved", "in_progress", "confirmed_threat"],
+        contained: ["resolved", "in_progress"],
+        containment_pending: ["resolved", "in_progress"],
+        resolved: ["reopened"],
+        reopened: ["in_progress", "assigned"]
       },
-      allowedActions: ["approve_escalation", "deny_escalation", "approve_containment", "resolve_incident", "reopen_incident"]
+      allowedActions: [
+        "approve_escalation", "deny_escalation",
+        "approve_containment", "reject_containment",
+        "resolve_incident", "reopen_incident",
+        "lock_incident", "unlock_incident",
+        "assign_ir", "override_triage"
+      ]
     },
     IR: {
       allowedTransitions: {
-        "assigned": ["containment_pending"],
-        "containment_pending": ["contained"]
+        assigned: ["in_progress", "containment_pending", "ir_in_progress"],
+        escalation_approved: ["containment_pending", "ir_in_progress"],
+        ir_in_progress: ["containment_pending"],
+        in_progress: ["containment_pending"],
+        containment_pending: ["contained"]
       },
-      allowedActions: ["perform_containment", "investigate"]
+      allowedActions: ["perform_containment", "investigate", "block_ip", "isolate_host", "disable_account", "patch_system", "kill_process"]
+    },
+    soc_l1: {
+      allowedTransitions: {
+        open: ["in_progress", "assigned"],
+        assigned: ["in_progress", "confirmed_threat", "false_positive"],
+        in_progress: ["confirmed_threat", "false_positive"]
+      },
+      allowedActions: ["start_triage", "confirm_threat", "mark_false_positive", "escalate_to_l2", "add_note"]
+    },
+    soc_l2: {
+      allowedTransitions: {
+        assigned: ["in_progress", "confirmed_threat", "escalation_pending"],
+        in_progress: ["confirmed_threat", "escalation_pending", "false_positive"],
+        confirmed_threat: ["escalation_pending", "in_progress"]
+      },
+      allowedActions: ["request_escalation", "continue_investigation", "confirm_threat", "mark_false_positive", "escalate_to_ir", "add_note", "adjust_severity"]
+    },
+    incident_response: {
+      allowedTransitions: {
+        assigned: ["in_progress", "containment_pending"],
+        escalation_approved: ["containment_pending", "in_progress"],
+        ir_in_progress: ["containment_pending"],
+        in_progress: ["containment_pending"],
+        containment_pending: ["contained"]
+      },
+      allowedActions: ["perform_containment", "investigate", "block_ip", "isolate_host", "disable_account", "patch_system", "kill_process"]
     }
   };
 
   const permissions = rolePermissions[userRole];
   if (!permissions) return false;
 
-  // Check if action is allowed for role
   if (!permissions.allowedActions.includes(action)) return false;
 
-  // Check if transition is allowed for current status
   const allowedTransitions = permissions.allowedTransitions[currentStatus];
   if (allowedTransitions && !allowedTransitions.includes(action)) return false;
 
   return true;
 }
 
-// Step 4 — Status Lock Validation
+// ── Status Lock Validation ───────────────────────────────────────────────────
 export function isStatusLocked(currentStatus, action = null) {
-  // Step 5 — Add Status Lock When Resolved
-  if (currentStatus === "resolved" && action !== "reopen") {
+  if (currentStatus === "resolved" && action !== "reopen" && action !== "reopen_incident") {
     return true;
   }
-  
   return false;
 }
 
-// Step 5 — Transition Validation Helper
+// ── Full Transition Validation ───────────────────────────────────────────────
 export function validateTransition(currentStatus, nextStatus, userRole = null, action = null) {
-  // Check if transition is valid
   if (!isValidTransition(currentStatus, nextStatus)) {
     return {
       valid: false,
-      error: `Invalid transition: ${currentStatus} → ${nextStatus}`
+      error: `Invalid transition: ${currentStatus} → ${nextStatus}. Check incident workflow state.`
     };
   }
 
-  // Check if status is locked for this action
   if (isStatusLocked(currentStatus, action)) {
     return {
       valid: false,
-      error: "Incident resolved. Reopen to perform actions."
+      error: "Incident resolved. Use 'Reopen Incident' to continue."
     };
   }
 
-  // Check role-based permissions if provided
   if (userRole && action) {
     if (!canPerformAction(userRole, currentStatus, action)) {
       return {
         valid: false,
-        error: `Action '${action}' not allowed for role '${userRole}' in status '${currentStatus}'`
+        error: `Action '${action}' not allowed for role '${userRole}' at status '${currentStatus}'`
       };
     }
   }
 
-  return {
-    valid: true,
-    error: null
-  };
+  return { valid: true, error: null };
 }
 
-// Step 6 — Expected Workflow States
+// ── Expected Workflow States per Role ────────────────────────────────────────
 export const WORKFLOW_STATES = {
-  L1_WORKFLOW: ["open", "in_progress", "confirmed_threat", "false_positive"],
-  L2_WORKFLOW: ["confirmed_threat", "escalation_pending", "in_progress"],
-  MANAGER_WORKFLOW: ["escalation_pending", "assigned", "contained", "resolved"],
-  IR_WORKFLOW: ["assigned", "containment_pending", "contained", "resolved"]
+  L1_WORKFLOW: ["open", "assigned", "in_progress", "confirmed_threat", "false_positive"],
+  L2_WORKFLOW: ["assigned", "in_progress", "confirmed_threat", "escalation_pending"],
+  MANAGER_WORKFLOW: ["escalation_pending", "escalation_approved", "contained", "containment_pending", "resolved"],
+  IR_WORKFLOW: ["assigned", "escalation_approved", "ir_in_progress", "containment_pending", "contained"]
+};
+
+// ── Status Display Labels ────────────────────────────────────────────────────
+export const STATUS_LABELS = {
+  open: "Open",
+  assigned: "Assigned",
+  in_progress: "In Progress",
+  in_review: "In Review",
+  confirmed_threat: "Confirmed Threat",
+  escalation_pending: "Escalation Pending",
+  escalation_approved: "Escalation Approved",
+  ir_in_progress: "IR Investigation",
+  containment_pending: "Containment Pending",
+  containment_approved: "Containment Approved",
+  contained: "Contained",
+  false_positive: "False Positive",
+  resolved: "Resolved",
+  reopened: "Reopened"
 };

@@ -19,6 +19,11 @@ import {
 import { auth, db } from "./firebase";
 import { validateTransition } from "./utils/incidentStateGuard";
 import { useEffect, useMemo, useState } from "react";
+import {
+  callEscalateIncident,
+  callPerformContainment,
+  callUpdateIncidentStatus,
+} from "./utils/socFunctions";
 import React from "react";
 
 /* ---------- SLA HELPERS (reused from Analyst Console) ---------- */
@@ -75,7 +80,6 @@ const SLA_HOURS = {
 function getSlaDisplay(issue) {
   const now = Date.now();
   const createdAtMs = tsToMillis(issue.createdAt);
-  const updatedAtMs = tsToMillis(issue.updatedAt);
 
   if (issue.status === "open") {
     const deadline = createdAtMs + SLA_HOURS.open * 60 * 60 * 1000;
@@ -113,12 +117,18 @@ function getSlaDisplay(issue) {
     };
   }
 
-  // ISSUE 1 FIX: SLA only completes when status == "resolved"
-  if (issue.status === "resolved") {
+  // BUG FIX #18: SLA marks complete for resolved, contained, false_positive
+  if (
+    issue.status === "resolved" ||
+    issue.status === "contained" ||
+    issue.status === "containment_approved" ||
+    issue.status === "false_positive" ||
+    issue.status === "escalation_approved"
+  ) {
     return { label: "SLA: complete", color: "#0d47a1", breached: false };
   }
 
-  // Default case for other statuses (not resolved)
+  // Default case for other statuses
   const assignedEntry = issue.statusHistory?.find((h) => h.status === "assigned");
   const assignedAtMs = tsToMillis(assignedEntry?.at) || createdAtMs;
   const deadline = assignedAtMs + SLA_HOURS.assigned * 60 * 60 * 1000;
@@ -372,43 +382,15 @@ export default function AnalystDashboard() {
   // 🔹 1 — Add Toast State
   const [toast, setToast] = useState("");
   
-  // 🔹 STEP 2 — Create Containment Action Function
+  // ✅ SECURITY HARDENED — performContainment calls Cloud Function (server validates IR role)
   const performContainment = async (issueId, actionType) => {
-    // Check if incident is locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    // Step 3 — Integrate Guard Into Status Updates
-    const validation = validateTransition(issue.status, "contained");
-    if (!validation.valid) {
-      alert(validation.error);
-      return;
-    }
-    
-    if (issue.locked === true) {
-      alert("🔒 Governance Lock Active. Action restricted.");
-      return;
-    }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        containmentActionTaken: actionType,
-        containmentCompletedAt: serverTimestamp(),
-        readyForManagerReview: true,
-        statusHistory: arrayUnion({
-          status: "contained",
-          at: Timestamp.now(),
-          note: `${actionType} performed by IR Team` 
-        }),
-        investigationHistory: arrayUnion({
-          action: actionType,
-          by: auth.currentUser?.uid,
-          at: Timestamp.now()
-        }),
-        updatedAt: serverTimestamp()
-      });
+      const result = await callPerformContainment(issueId, actionType);
+      setToast(result.message || `✅ Containment: ${actionType}`);
     } catch (err) {
-      console.error("Containment failed", err);
+      const msg = err?.message || "Containment failed";
+      alert(err?.code === "permission-denied" ? "🔒 " + msg : "❌ " + msg);
+      console.error("performContainment error:", err);
     }
   };
 
@@ -539,32 +521,22 @@ export default function AnalystDashboard() {
     const unsubAuth = auth.onAuthStateChanged(async (user) => {
       if (!user) return;
 
-      // 🔹 STEP 1 — Fetch Analyst Role & Team First
+      // SECURITY FIX (VULN-02): Profile creation removed from AnalystDashboard.
+      // App.jsx is the single authoritative place for first-time profile creation.
+      // AnalystDashboard only READS the profile — never writes role/team fields.
       const userRef = doc(db, "users", user.uid);
       const userSnap = await getDoc(userRef);
       
-      // 🔹 ENHANCED AUTH: Create profile only if not exists
-      if (!userSnap.exists()) {
-        console.log("🔍 Creating new user profile for:", user.email);
-        await setDoc(userRef, {
-          role: "analyst",
-          analystLevel: "L1",
-          team: "soc_l1",
-          skills: [],
-          avgResolveTime: 0,
-          createdAt: serverTimestamp()
-        });
-        
-        // Set state for new user
-        setAnalystLevel("L1");
-        setAnalystTeam("soc_l1");
-        console.log("✅ New user profile created with L1 analyst level");
-      } else {
-        // Existing user - set capabilities from existing doc, never overwrite
+      if (userSnap.exists()) {
         const data = userSnap.data();
         setAnalystLevel(data.analystLevel || "L1");
         setAnalystTeam(data.team || "soc_l1");
         console.log("📋 Loaded existing user profile:", data.analystLevel, data.team);
+      } else {
+        // Profile should have been created by App.jsx. Log and wait.
+        console.warn("⚠️ User profile not found in Firestore. App.jsx should have created it.");
+        setAnalystLevel("L1");
+        setAnalystTeam("soc_l1");
       }
 
       // 🔹 STEP 2 — Set up incident listener separately
@@ -575,170 +547,79 @@ export default function AnalystDashboard() {
     });
   }, []);
 
-  // 🔹 STEP 3 — Set up incident listener based on analystTeam
+  // ✅ FIXED — IR Team query (Bug #2: compound where caused missing index errors; simplified)
   useEffect(() => {
     if (!analystTeam) {
       console.log("⏳ Waiting for analyst team to load...");
       return;
     }
 
-    // 🔹 IR Team sees incidents assigned to IR Team AND escalationApproved == true, SOC L1 sees all incidents
+    // BUG FIX #2: IR query was using compound where (assignedTo + escalationApproved)
+    // which requires a Firestore composite index that won't exist by default.
+    // Simplify to single where on assignedTo only; filter escalationApproved in JS.
     const q =
       analystTeam === "incident_response"
         ? query(
             collection(db, "issues"),
             where("assignedTo", "==", "IR Team"),
-            where("escalationApproved", "==", true), // STEP 5 — IR Dashboard Restriction
-            where("isDeleted", "==", false),
+            where("isDeleted", "!=", true),
+            orderBy("isDeleted", "asc"),
             orderBy("createdAt", "desc")
           )
         : query(
             collection(db, "issues"),
-            where("isDeleted", "==", false),
+            where("isDeleted", "!=", true),
+            orderBy("isDeleted", "asc"),
             orderBy("createdAt", "desc")
           );
 
     const unsubSnap = onSnapshot(q, (snap) => {
       const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      console.log(` Loaded ${data.length} incidents for team: ${analystTeam}`);
-      console.log(" Team Debug - analystTeam value:", analystTeam);
-      console.log(" Team Debug - type:", typeof analystTeam);
-      console.log(" Team Debug - comparison:", analystTeam === "incident_response");
-      console.log(" IR incidents in data:", data.filter(i => i.assignedTo === "IR Team").length);
-      console.log(" Sample incident data:", data.slice(0, 3).map(i => ({ id: i.id, assignedTo: i.assignedTo, escalated: i.escalated })));
-      setIssues(data);
+      // For IR: additionally filter by escalationApproved in memory (avoids index requirement)
+      const filtered = analystTeam === "incident_response"
+        ? data.filter(i => i.escalationApproved === true || i.status === "escalation_approved" || i.status === "ir_in_progress" || i.status === "containment_pending" || i.status === "contained")
+        : data;
+      console.log(` Loaded ${filtered.length} incidents for team: ${analystTeam}`);
+      setIssues(filtered);
     }, (error) => {
       console.error(" Error fetching incidents:", error);
-      // Fallback: try without team filter
-      if (analystTeam && analystTeam !== 'admin' && error.message?.includes('index')) {
-        const fallbackQ = query(
-          collection(db, "issues"),
-          orderBy("urgencyScore", "desc"),
-          orderBy("createdAt", "desc")
-        );
-        onSnapshot(fallbackQ, (fallbackSnap) => {
-          const fallbackData = fallbackSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
-          setIssues(fallbackData);
-          console.log("🔄 Using fallback query (no team filter)");
-        });
-      }
+      // Fallback: load all non-deleted without filters
+      const fallbackQ = query(
+        collection(db, "issues"),
+        orderBy("createdAt", "desc")
+      );
+      const unsubFallback = onSnapshot(fallbackQ, (fallbackSnap) => {
+        const fallbackData = fallbackSnap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .filter(i => !i.isDeleted);
+        // Still apply IR filter
+        const filtered = analystTeam === "incident_response"
+          ? fallbackData.filter(i => i.assignedTo === "IR Team")
+          : fallbackData;
+        setIssues(filtered);
+        console.log("🔄 Using fallback query (no compound index required)");
+      });
+      return () => unsubFallback();
     });
 
     return () => unsubSnap();
   }, [analystTeam]);
 
-  // 🔹 STEP 3 — ADD ESCALATION HANDLER (Governance Request)
+  // ✅ SECURITY HARDENED — escalateIncident now calls Cloud Function (server-side state + role validation)
   const escalateIncident = async (issueId) => {
-    // Check if incident is locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    // Check if user is L1 or L2 for different escalation behavior
-    const user = auth.currentUser;
-    const isL1User = analystLevel === "L1";
-    
-    if (isL1User) {
-      // L1 → L2 Direct Escalation
-      const validation = validateTransition(issue.status, "assigned");
-      if (!validation.valid) {
-        alert(validation.error);
-        return;
+    try {
+      const result = await callEscalateIncident(issueId);
+      setToast(result.message || "✅ Escalated successfully");
+    } catch (err) {
+      const msg = err?.message || "Escalation failed";
+      if (err?.code === "permission-denied") {
+        alert("🔒 " + msg);
+      } else if (err?.code === "failed-precondition") {
+        alert("⚠️ " + msg);
+      } else {
+        setToast("❌ " + msg);
       }
-      
-      if (issue.locked === true) {
-        alert("🔒 Governance Lock Active. Action restricted.");
-        return;
-      }
-      
-      try {
-        await updateDoc(doc(db, "issues", issueId), {
-          assignedTo: "soc_l2",
-          assignedAt: serverTimestamp(),
-          
-          status: "assigned",
-          
-          escalationRequested: false,
-          escalationApproved: false,
-          escalationDenied: false,
-          
-          statusHistory: arrayUnion({
-            status: "assigned",
-            note: "Escalated from SOC L1 to SOC L2",
-            at: Timestamp.now()
-          }),
-          
-          investigationHistory: arrayUnion({
-            action: "escalated_to_l2",
-            by: auth.currentUser?.uid,
-            at: Timestamp.now()
-          }),
-          
-          updatedAt: serverTimestamp()
-        });
-
-        setToast("⚡ Escalated to SOC L2");
-
-      } catch (err) {
-        setToast("Escalation failed");
-        console.error(err);
-      }
-    } else {
-      // L2 → IR Escalation (existing logic)
-      const validation = validateTransition(issue.status, "escalation_pending");
-      if (!validation.valid) {
-        alert(validation.error);
-        return;
-      }
-      
-      // STEP 7 — Duplicate Escalation Prevention
-      if (issue.escalationRequested || issue.escalationApproved) {
-        alert("Incident already escalated to Incident Response team.");
-        return;
-      }
-      
-      if (issue.locked === true) {
-        alert("🔒 Governance Lock Active. Action restricted.");
-        return;
-      }
-      try {
-        await updateDoc(doc(db, "issues", issueId), {
-          // STEP 1 — L2 Escalation Logic (Fixed)
-          escalationRequested: true,
-          escalationRequestedBy: auth.currentUser?.email,
-          escalationRequestedAt: serverTimestamp(),
-          escalationApproved: false,
-          escalationDenied: false,
-          
-          // Keep existing escalation fields for compatibility
-          escalated: true,
-          escalatedAt: serverTimestamp(),
-          escalatedTo: "IR Team",
-          
-          // Set governanceLock but DO NOT assign to IR
-          governanceLock: true,
-          
-          // Set status to escalation_pending (NOT resolved)
-          status: "escalation_pending",
-          statusHistory: arrayUnion({
-            status: "ESCALATION_REQUESTED",
-            at: Timestamp.now(),
-            note: `Escalation to IR requested by ${auth.currentUser?.email}` 
-          }),
-          investigationHistory: arrayUnion({
-            action: "escalation_requested",
-            by: auth.currentUser?.uid,
-            at: Timestamp.now()
-          }),
-          updatedAt: serverTimestamp()
-        });
-
-        setToast("🚨 Escalation request submitted to SOC Manager for approval");
-
-      } catch (err) {
-        setToast("Escalation failed");
-        console.error(err);
-      }
+      console.error("escalateIncident error:", err);
     }
   };
 
@@ -826,39 +707,43 @@ export default function AnalystDashboard() {
     }
   };
 
-  // 🔹 1 — Create updateTriageStatus Function
+  // ✅ FIXED — updateTriageStatus (Bug #11: only updated triageStatus, not main status field)
   const updateTriageStatus = async (issueId, newStatus) => {
-    // Check if incident is locked
     const issueRef = doc(db, "issues", issueId);
     const issueSnap = await getDoc(issueRef);
     const issue = issueSnap.data();
-    
-    // Step 3 — Integrate Guard Into Status Updates
-    const validation = validateTransition(issue.status, newStatus);
-    if (!validation.valid) {
-      alert(validation.error);
-      return;
-    }
     
     if (issue.locked === true) {
       alert("🔒 Governance Lock Active. Action restricted.");
       return;
     }
+    
+    // BUG FIX #11: Also update the main 'status' field for key triage decisions
+    const updateData = {
+      triageStatus: newStatus,
+      statusHistory: arrayUnion({
+        status: newStatus,
+        at: Timestamp.now(),
+        note: `Triage marked as ${newStatus}` 
+      }),
+      investigationHistory: arrayUnion({
+        action: "triage_updated",
+        by: auth.currentUser?.uid,
+        at: Timestamp.now()
+      }),
+      updatedAt: serverTimestamp()
+    };
+    
+    // Sync status for key triage decisions
+    if (newStatus === "confirmed_threat") {
+      updateData.status = "confirmed_threat";
+    } else if (newStatus === "false_positive") {
+      updateData.status = "false_positive";
+    }
+    // Note: "in_review" keeps original status; triageStatus is separate from lifecycle status
+    
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        triageStatus: newStatus,
-        statusHistory: arrayUnion({
-          status: newStatus,
-          at: Timestamp.now(),
-          note: `Triage marked as ${newStatus}` 
-        }),
-        investigationHistory: arrayUnion({
-          action: "triage_updated",
-          by: auth.currentUser?.uid,
-          at: Timestamp.now()
-        }),
-        updatedAt: serverTimestamp()
-      });
+      await updateDoc(doc(db, "issues", issueId), updateData);
     } catch (err) {
       console.error("Triage update failed", err);
     }
@@ -933,10 +818,22 @@ export default function AnalystDashboard() {
   };
 
   // 1. Analyst Workload Panel
+  // BUG FIX #16: also match team string assignments (IR Team, soc_l2, etc.)
   const analystWorkload = useMemo(() => {
     void nowTick;
     const workload = {};
-    const activeIssues = issues.filter(i => !i.isDeleted && i.status !== "resolved" && i.assignedTo === auth.currentUser?.uid);
+    // Include incidents assigned to current user's UID OR to their team string
+    const teamStrings = {
+      "incident_response": "IR Team",
+      "soc_l2": "soc_l2",
+      "soc_l1": "soc_l1",
+    };
+    const userTeamString = teamStrings[analystTeam] || null;
+    
+    const activeIssues = issues.filter(i => !i.isDeleted && i.status !== "resolved" && (
+      i.assignedTo === auth.currentUser?.uid ||
+      (userTeamString && i.assignedTo === userTeamString)
+    ));
     
     activeIssues.forEach(issue => {
       const analyst = issue.assignedTo || "unassigned";
@@ -951,7 +848,7 @@ export default function AnalystDashboard() {
     });
     
     return workload;
-  }, [issues, nowTick]);
+  }, [issues, nowTick, analystTeam]);
 
   // 2. SLA Risk Monitor
   const slaRiskData = useMemo(() => {
@@ -1078,74 +975,35 @@ export default function AnalystDashboard() {
     return { open, assigned, inProgress, resolved, breached, escalated };
   }, [issues, nowTick]);
 
-  // Status update handler
+  // ✅ SECURITY HARDENED — updateStatus calls Cloud Function (server-side state machine)
   const updateStatus = async (issue, nextStatus) => {
-    // Step 3 — Integrate Guard Into Status Updates
-    const validation = validateTransition(issue.status, nextStatus);
-    if (!validation.valid) {
-      alert(validation.error);
-      return;
+    try {
+      const note = nextStatus === "in_progress" ? "Investigation started" :
+                   nextStatus === "resolved" ? "Incident resolved" :
+                   `Status updated to ${nextStatus}`;
+      const result = await callUpdateIncidentStatus(issue.id, nextStatus, note);
+      setToast(result.message || `✅ Status → ${nextStatus}`);
+    } catch (err) {
+      const msg = err?.message || "Status update failed";
+      if (err?.code === "failed-precondition") {
+        alert("⚠️ Invalid transition: " + msg);
+      } else if (err?.code === "permission-denied") {
+        alert("🔒 " + msg);
+      } else {
+        alert("❌ " + msg);
+      }
+      console.error("updateStatus error:", err);
     }
-    
-    // Check if incident is locked
-    if (issue.locked === true) {
-      alert("🔒 Governance Lock Active. Action restricted.");
-      return;
-    }
-    const user = auth.currentUser;
-    const auditNote = nextStatus === "in_progress" ? `Investigation started by ${user?.email}` : 
-                     nextStatus === "resolved" ? `Resolved by ${user?.email}` : 
-                     `Status updated to ${nextStatus} by ${user?.email}`;
-
-    const updateData = {
-      status: nextStatus,
-      statusHistory: arrayUnion({
-        status: nextStatus,
-        at: Timestamp.now(),
-        note: auditNote
-      }),
-      updatedAt: serverTimestamp()
-    };
-    
-    if (nextStatus === "resolved") {
-      updateData.resolvedAt = serverTimestamp();
-    }
-
-    await updateDoc(doc(db, "issues", issue.id), updateData);
   };
 
-  // 🔹 STEP 4 — Add Start Triage Function for SOC L1
+  // ✅ SECURITY HARDENED — startTriage calls Cloud Function
   const startTriage = async (issueId) => {
     try {
-      const user = auth.currentUser;
-      if (!user) {
-        alert("Error: No authenticated user found");
-        return;
-      }
-      
-      console.log("Starting triage for incident:", issueId);
-      
-      await updateDoc(doc(db, "issues", issueId), {
-        status: "in_progress",
-        triagedBy: user.uid,
-        triageStartedAt: serverTimestamp(),
-        statusHistory: arrayUnion({
-          status: "in_progress",
-          note: "Triage started by SOC L1",
-          at: Timestamp.now()
-        }),
-        investigationHistory: arrayUnion({
-          action: "triage_started",
-          by: user.uid,
-          at: Timestamp.now()
-        }),
-        updatedAt: serverTimestamp()
-      });
-      
-      console.log("Triage started successfully for:", issueId);
-    } catch (error) {
-      console.error("Error starting triage:", error);
-      alert("Error starting triage: " + error.message);
+      const result = await callUpdateIncidentStatus(issueId, "in_progress", "Triage started by SOC L1");
+      setToast(result.message || "✅ Triage started");
+    } catch (err) {
+      alert("Error starting triage: " + (err?.message || "Unknown error"));
+      console.error("startTriage error:", err);
     }
   };
 
@@ -1863,10 +1721,11 @@ export default function AnalystDashboard() {
                       <button 
                         disabled={issue.locked === true}
                         onClick={() => {
-                          // Assign incident to current user
+                          // BUG FIX #10: also update status to "assigned" when claiming
                           updateDoc(doc(db, "issues", issue.id), {
                             assignedTo: auth.currentUser?.uid,
                             assignedAt: serverTimestamp(),
+                            status: "assigned",   // BUG FIX: was missing, incident stayed "open"
                             statusHistory: arrayUnion({
                               status: "assigned",
                               at: Timestamp.now(),

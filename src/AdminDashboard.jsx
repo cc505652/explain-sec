@@ -21,9 +21,10 @@ import {
   updatePassword as updateAuthPassword,
   signOut
 } from 'firebase/auth';
-import { initializeApp } from "firebase/app";
+import { initializeApp, getApps } from "firebase/app";
 import { getAuth } from "firebase/auth";
 import { auth, db } from './firebase';
+import { callUpdateRole } from './utils/socFunctions';
 
 // Import the actual firebase config
 const firebaseConfig = {
@@ -36,8 +37,10 @@ const firebaseConfig = {
   measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || "G-00WHD7EFK5"
 };
 
-// Secondary Firebase app instance for user creation
-const secondaryApp = initializeApp(firebaseConfig, "SecondaryApp");
+// SECURITY FIX (VULN-18): Guard against duplicate initialization on HMR (hot module reload)
+// getApps() returns currently initialized Firebase apps; reuse if 'SecondaryApp' already exists
+const secondaryApp = getApps().find(a => a.name === "SecondaryApp")
+  || initializeApp(firebaseConfig, "SecondaryApp");
 const secondaryAuth = getAuth(secondaryApp);
 
 export default function AdminDashboard() {
@@ -342,24 +345,29 @@ export default function AdminDashboard() {
     }
   };
 
-  // Check if user has admin privileges by querying roles collection
+  // BUG FIX #14: Admin check no longer depends on roles collection existence
+  // Falls back to direct role check if roles collection is unavailable
   const checkIfUserIsAdmin = async (userRole) => {
+    // Direct role check first (works even without roles collection seeded)
+    if (userRole === 'admin') return true;
+    
     try {
       const roleDoc = await getDoc(doc(db, 'roles', userRole));
       if (!roleDoc.exists()) {
-        console.log(`Role ${userRole} not found in roles collection`);
-        return false;
+        // roles collection not seeded yet — trust the direct role field
+        console.log(`Role ${userRole} not found in roles collection; falling back to role field`);
+        return userRole === 'admin';
       }
       
       const roleData = roleDoc.data();
-      // Check if role has system_admin module enabled
       const hasSystemAdmin = roleData.enabledModules?.includes('system_admin') || false;
       
       console.log(`User role: ${userRole}, has system_admin: ${hasSystemAdmin}`);
       return hasSystemAdmin;
     } catch (error) {
       console.error('Error checking user admin status:', error);
-      return false;
+      // On Firestore error, fall back to direct role check
+      return userRole === 'admin';
     }
   };
 
