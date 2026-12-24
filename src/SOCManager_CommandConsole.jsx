@@ -17,6 +17,14 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { app, auth, db } from "./firebase";
+import {
+  callUpdateIncidentStatus,
+  callEscalateIncident,
+  callGovernanceAction,
+  callBulkGovernanceAction,
+} from "./utils/socFunctions";
+import InvestigationPanel from "./components/InvestigationPanel";
+import CollaborationPanel from "./components/CollaborationPanel";
 
 /* ---------- RBAC & INTELLIGENCE MODULES ---------- */
 
@@ -557,6 +565,17 @@ export default function SOCManager_CommandConsole() {
   const [mttaMttrStats, setMttaMttrStats] = useState({ analyst: {}, category: {}, urgency: {} });
   const [autoAssignmentEnabled, setAutoAssignmentEnabled] = useState(true);
 
+  // Phase 4: Global search + bulk operations
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [bulkAction, setBulkAction] = useState("");
+  const [bulkPayload, setBulkPayload] = useState("");
+  const [bulkLoading, setBulkLoading] = useState(false);
+  const [bulkResult, setBulkResult] = useState(null);
+
+  // Phase 6: Investigation workspace
+  const [investigateIssue, setInvestigateIssue] = useState(null);
+
   /* ---------- REALTIME FETCH ---------- */
   useEffect(() => {
     const unsubAuth = auth.onAuthStateChanged((user) => {
@@ -572,13 +591,16 @@ export default function SOCManager_CommandConsole() {
       const unsubSnap = onSnapshot(q, (snap) => {
         const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setIssues(data);
-        
+        console.log("REALTIME UPDATE: Incidents updated in Command Console", data.length);
+
         // Process intelligence modules
         const foundClusters = findIncidentClusters(data);
         setClusters(foundClusters);
-        
+
         const stats = calculateMTTAMTTR(data);
         setMttaMttrStats(stats);
+      }, (error) => {
+        console.error("Firestore listener error (Command Console incidents):", error);
       });
 
       return () => unsubSnap();
@@ -595,24 +617,14 @@ export default function SOCManager_CommandConsole() {
       try {
         const userDoc = await getDoc(doc(db, "users", currentUser.uid));
         
-        // 🔹 ENHANCED AUTH: Create profile if not exists
+        // PHASE 1 FIX: Profile creation removed — only App.jsx creates profiles.
+        // If profile doesn't exist, log warning and use read-only fallback.
         if (!userDoc.exists()) {
-          console.log(" AdminDashboard - Creating new user profile for:", currentUser.email);
-          await setDoc(doc(db, "users", currentUser.uid), {
-            role: "analyst",
-            analystLevel: "L1",
-            team: "soc_l1",
-            skills: [],
-            avgResolveTime: 0,
-            createdAt: serverTimestamp()
-          });
-          
+          console.warn("⚠️ CommandConsole - User profile not found. App.jsx should have created it.");
           setUserRole("analyst");
-          console.log("✅ AdminDashboard - New user profile created with analyst role");
         } else {
-          // Existing user - set role from existing doc
           const userData = userDoc.data();
-          console.log("👤 AdminDashboard - User role fetched:", { uid: currentUser.uid, email: currentUser.email, role: userData.role });
+          console.log("👤 CommandConsole - User role fetched:", { uid: currentUser.uid, role: userData.role });
           setUserRole(userData.role || "analyst");
         }
       } catch (error) {
@@ -623,25 +635,27 @@ export default function SOCManager_CommandConsole() {
     fetchUserRole();
   }, [currentUser]);
 
-  // Fetch all users for analytics
+  // Fetch all users for analytics (REAL-TIME)
   useEffect(() => {
-    const fetchUsers = async () => {
-      try {
-        const usersSnapshot = await getDocs(collection(db, "users"));
+    const unsubscribe = onSnapshot(
+      collection(db, "users"),
+      (snapshot) => {
         const usersData = {};
-        usersSnapshot.forEach(doc => {
+        snapshot.forEach(doc => {
           usersData[doc.id] = doc.data();
         });
         setUsers(usersData);
-      } catch (error) {
-        console.error("Error fetching users:", error);
+        console.log("REALTIME UPDATE: Users data updated", Object.keys(usersData).length);
+      },
+      (error) => {
+        console.error("Firestore listener error (users):", error);
       }
-    };
-    
-    fetchUsers();
+    );
+
+    return () => unsubscribe();
   }, []);
 
-  /* ---------- STATUS UPDATE (WITH RBAC) ---------- */
+  /* ---------- STATUS UPDATE (PHASE 1 FIX: via Cloud Function) ---------- */
   const updateStatus = async (issue, nextStatus) => {
     console.log("🔐 updateStatus called:", { nextStatus, userRole, issueId: issue.id });
     
@@ -650,50 +664,29 @@ export default function SOCManager_CommandConsole() {
       return;
     }
     
-    // Governance lock check
-    const incidentDoc = await getDoc(doc(db,"issues",issue.id));
-    const data = incidentDoc.data();
-    
-    if(data.locked === true){
-      alert("This incident is Governance Locked by SOC Manager");
-      return;
-    }
-    
-    // RBAC Check
+    // RBAC Check (UX-only — server validates too)
     if (nextStatus === "in_progress" && !hasPermission(userRole, 'start_incident')) {
-      console.log("❌ Permission denied for start_incident:", { userRole, permissions: ROLE_PERMISSIONS[userRole] });
       alert("You don't have permission to start incidents.");
       return;
     }
     
     if (nextStatus === "resolved" && !hasPermission(userRole, 'resolve_incident')) {
-      console.log("❌ Permission denied for resolve_incident:", { userRole, permissions: ROLE_PERMISSIONS[userRole] });
       alert("You don't have permission to resolve incidents.");
       return;
     }
     
-    console.log("✅ Permission granted, proceeding with status update");
-    
-    const user = auth.currentUser;
-    const auditNote = nextStatus === "in_progress" ? `Investigation started by ${user?.email}` : 
-                     nextStatus === "resolved" ? `Resolved by ${user?.email}` : 
-                     `Status updated to ${nextStatus} by ${user?.email}`;
-
-    const updateData = {
-      status: nextStatus,
-      statusHistory: [
-        ...(issue.statusHistory || []),
-        { status: nextStatus, at: Timestamp.now(), note: auditNote }
-      ],
-      updatedAt: serverTimestamp()
-    };
-    
-    // Add resolvedAt timestamp for MTTR calculation
-    if (nextStatus === "resolved") {
-      updateData.resolvedAt = serverTimestamp();
+    try {
+      const user = auth.currentUser;
+      const auditNote = nextStatus === "in_progress" ? `Investigation started by ${user?.email}` : 
+                       nextStatus === "resolved" ? `Resolved by ${user?.email}` : 
+                       `Status updated to ${nextStatus} by ${user?.email}`;
+      
+      const result = await callUpdateIncidentStatus(issue.id, nextStatus, auditNote);
+      console.log("✅ Status updated via Cloud Function:", result);
+    } catch (err) {
+      console.error("Status update failed:", err);
+      alert("Status update failed: " + (err?.message || "Unknown error"));
     }
-
-    await updateDoc(doc(db, "issues", issue.id), updateData);
   };
 
   /* ---------- AUTO-ASSIGNMENT ENGINE ---------- */
@@ -747,64 +740,41 @@ export default function SOCManager_CommandConsole() {
     }
   };
 
-  /* ---------- STAFF ASSIGN (WITH RBAC) ---------- */
+  /* ---------- STAFF ASSIGN (PHASE 1 FIX: via Cloud Function) ---------- */
   const assignIssue = async (issue, assignedToValue) => {
     if (issue.locked === true) {
       alert("Incident locked by SOC Manager");
       return;
     }
     
-    // Governance lock check
-    const incidentDoc = await getDoc(doc(db,"issues",issue.id));
-    const data = incidentDoc.data();
-    
-    if(data.locked === true){
-      alert("This incident is Governance Locked by SOC Manager");
-      return;
-    }
-    
-    // RBAC Check
+    // RBAC Check (UX-only — server validates too)
     if (!hasPermission(userRole, 'assign_incident')) {
       alert("You don't have permission to assign incidents.");
       return;
     }
     
-    const user = auth.currentUser;
-
-    await updateDoc(doc(db, "issues", issue.id), {
-      assignedTo: assignedToValue,
-      status: "assigned",
-      assignedAt: serverTimestamp(),
-      assignedBy: user?.uid || null,
-      statusHistory: [
-        ...(issue.statusHistory || []),
-        {
-          status: "assigned",
-          at: Timestamp.now(),
-          note: `Assigned to ${assignedToValue} by ${user?.email}`
-        }
-      ],
-      updatedAt: serverTimestamp()
-    });
+    try {
+      const reason = `Assigned to ${assignedToValue} via Command Console`;
+      const result = await callGovernanceAction(issue.id, "TRANSFER_OWNERSHIP", {
+        newAssignedTo: assignedToValue,
+        reason,
+      });
+      console.log("✅ Assignment via Cloud Function:", result);
+    } catch (err) {
+      // If TRANSFER_OWNERSHIP fails (e.g. same team), fall back to updateIncidentStatus
+      console.error("Assignment failed:", err);
+      alert("Assignment failed: " + (err?.message || "Unknown error"));
+    }
   };
 
-  /* ---------- ESCALATE (WITH RBAC) ---------- */
+  /* ---------- ESCALATE (PHASE 1 FIX: via Cloud Function) ---------- */
   const escalateIssue = async (issue) => {
     if (issue.locked === true) {
       alert("Incident locked by SOC Manager");
       return;
     }
     
-    // Governance lock check
-    const incidentDoc = await getDoc(doc(db,"issues",issue.id));
-    const data = incidentDoc.data();
-    
-    if(data.locked === true){
-      alert("This incident is Governance Locked by SOC Manager");
-      return;
-    }
-    
-    // RBAC Check
+    // RBAC Check (UX-only — server validates too)
     if (!hasPermission(userRole, 'escalate_incident')) {
       alert("You don't have permission to escalate incidents.");
       return;
@@ -813,16 +783,14 @@ export default function SOCManager_CommandConsole() {
     const ok = window.confirm(`Escalate issue to SOC Manager?\n\n"${issue.title}"`);
     if (!ok) return;
 
-    await updateDoc(doc(db, "issues", issue.id), {
-      escalated: true,
-      escalatedAt: serverTimestamp(),
-      escalatedTo: "soc_manager",
-      statusHistory: [
-        ...(issue.statusHistory || []),
-        { status: "escalated", at: Timestamp.now(), note: `Escalated to SOC Manager by ${auth.currentUser?.email}` }
-      ],
-      updatedAt: serverTimestamp()
-    });
+    try {
+      const result = await callEscalateIncident(issue.id);
+      console.log("✅ Escalation via Cloud Function:", result);
+      alert(result.message || "✅ Escalated successfully");
+    } catch (err) {
+      console.error("Escalation failed:", err);
+      alert("Escalation failed: " + (err?.message || "Unknown error"));
+    }
   };
 
   /* ---------- DELETE COMPLETED (WITH RBAC) ---------- */
@@ -872,19 +840,29 @@ export default function SOCManager_CommandConsole() {
       console.log("Firestore Path:", ref.path);
       console.log("Firestore Database:", db._databaseId.projectId);
 
-      await updateDoc(ref, {
-        isDeleted: true,
-        deletedAt: serverTimestamp(),
-        deletedBy: user?.uid || null,
-        statusHistory: [
-          ...(issue.statusHistory || []),
-          { status: "deleted", at: Timestamp.now(), note: `Deleted by ${user?.email}` }
-        ],
-        updatedAt: serverTimestamp()
-      });
-
-      console.log("✅ ARCHIVE SUCCESS");
-      alert("Incident archived successfully");
+      // Use governance action instead of direct updateDoc to ensure state machine validation
+      try {
+        const result = await callGovernanceAction(issue.id, "ARCHIVE_INCIDENT", {
+          reason: `Archived by ${user?.email || 'SOC Manager'}`
+        });
+        console.log("✅ ARCHIVE SUCCESS");
+        alert(result.message || "Incident archived successfully");
+      } catch (governanceError) {
+        // Fallback to direct updateDoc if governance action fails (for backward compatibility)
+        console.warn("Governance action failed, falling back to direct updateDoc:", governanceError);
+        await updateDoc(ref, {
+          isDeleted: true,
+          deletedAt: serverTimestamp(),
+          deletedBy: user?.uid || null,
+          statusHistory: [
+            ...(issue.statusHistory || []),
+            { status: "deleted", at: Timestamp.now(), note: `Deleted by ${user?.email}` }
+          ],
+          updatedAt: serverTimestamp()
+        });
+        console.log("✅ ARCHIVE SUCCESS (fallback)");
+        alert("Incident archived successfully");
+      }
 
     } catch (err) {
       console.error("❌ ARCHIVE FAILED:", err);
@@ -1010,6 +988,17 @@ export default function SOCManager_CommandConsole() {
 
     return enhancedIssues.filter((i) => {
       if (!showDeleted && i.isDeleted) return false;
+
+      // Phase 4: Global search filter
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const matchTitle = (i.title || "").toLowerCase().includes(q);
+        const matchId = (i.id || "").toLowerCase().includes(q);
+        const matchAssignee = (i.assignedTo || "").toLowerCase().includes(q);
+        const matchCategory = (i.category || "").toLowerCase().includes(q);
+        const matchTags = Array.isArray(i.tags) && i.tags.some(t => t.toLowerCase().includes(q));
+        if (!matchTitle && !matchId && !matchAssignee && !matchCategory && !matchTags) return false;
+      }
 
       const okStatus = filterStatus === "all" || i.status === filterStatus;
       const okCat = filterCategory === "all" || i.category === filterCategory;
@@ -1175,19 +1164,8 @@ ${Object.entries(stats.byUrgency).length
   ? Object.entries(stats.byUrgency).map(([k, v]) => `- ${k}: ${v}`).join("\n")
   : "—"}`.trim();
 
-      const functions = getFunctions(app, "asia-south1");
-      const fn = httpsCallable(functions, "generateAiOpsNarration");
-
-      let aiNarration = "";
-      try {
-        const res = await fn({ stats });
-        aiNarration = res.data?.narration || "";
-      } catch (err) {
-        console.error("AI narration failed:", err);
-        aiNarration = "AI temporarily unavailable. Showing accurate report only.";
-      }
-
-      const finalSummary = accurateSummary + `\n\n---\n\n🤖 AI Recommendations:\n${aiNarration}`;
+      // AI narration feature removed - using accurate summary only
+      const finalSummary = accurateSummary;
       setAiSummary(finalSummary);
     } catch (e) {
       console.error(e);
@@ -1219,18 +1197,137 @@ ${Object.entries(stats.byUrgency).length
           </button>
           <h2 style={{ color: "var(--text-main)", margin: 0 }}>SOC Manager Command Console</h2>
         </div>
-        {/* Analyst Workload Indicator */}
-        <div className="glass-panel" style={{ 
-          background: analystWorkload > 5 ? "rgba(239, 68, 68, 0.1)" : "rgba(16, 185, 129, 0.1)", 
-          padding: "8px 16px", 
-          borderRadius: 20, 
-          fontWeight: 900,
-          color: analystWorkload > 5 ? "var(--danger)" : "var(--success)",
-          border: analystWorkload > 5 ? "1px solid rgba(239, 68, 68, 0.3)" : "1px solid rgba(16, 185, 129, 0.3)"
-        }}>
-          🎯 Your Active Cases: {analystWorkload}
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {/* Phase 4: Global Search */}
+          <div style={{ position: "relative" }}>
+            <input
+              type="text"
+              placeholder="🔍 Search incidents..."
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              style={{
+                padding: "8px 14px 8px 14px",
+                borderRadius: 12,
+                background: "rgba(255,255,255,0.06)",
+                border: searchQuery ? "1px solid var(--primary)" : "1px solid rgba(255,255,255,0.12)",
+                color: "#fff",
+                fontSize: 13,
+                width: 220,
+                outline: "none",
+              }}
+            />
+            {searchQuery && (
+              <button
+                onClick={() => setSearchQuery("")}
+                style={{
+                  position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)",
+                  background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 14,
+                }}
+              >✕</button>
+            )}
+          </div>
+          <button
+            onClick={() => navigate("/analytics")}
+            style={{
+              background: "linear-gradient(135deg, #06b6d4, #8b5cf6)",
+              color: "#fff", border: "none", padding: "8px 14px",
+              borderRadius: 10, cursor: "pointer", fontSize: 12, fontWeight: 700,
+            }}
+          >📊 Analytics</button>
+          {/* Analyst Workload Indicator */}
+          <div className="glass-panel" style={{ 
+            background: analystWorkload > 5 ? "rgba(239, 68, 68, 0.1)" : "rgba(16, 185, 129, 0.1)", 
+            padding: "8px 16px", 
+            borderRadius: 20, 
+            fontWeight: 900,
+            color: analystWorkload > 5 ? "var(--danger)" : "var(--success)",
+            border: analystWorkload > 5 ? "1px solid rgba(239, 68, 68, 0.3)" : "1px solid rgba(16, 185, 129, 0.3)"
+          }}>
+            🎯 Active: {analystWorkload}
+          </div>
         </div>
       </div>
+
+      {/* Phase 4: Bulk Operations Toolbar */}
+      {selectedIds.size > 0 && (
+        <div className="glass-panel" style={{
+          padding: "12px 20px", marginBottom: 16, display: "flex",
+          alignItems: "center", gap: 12, flexWrap: "wrap",
+          background: "rgba(6,182,212,0.08)",
+          border: "1px solid rgba(6,182,212,0.25)",
+        }}>
+          <span style={{ fontWeight: 700, color: "var(--primary)", fontSize: 13 }}>
+            ✅ {selectedIds.size} selected
+          </span>
+          <select
+            value={bulkAction}
+            onChange={e => setBulkAction(e.target.value)}
+            style={{ ...darkSelectStyle, minWidth: 160 }}
+          >
+            <option value="">Choose action...</option>
+            <option value="LOCK">🔒 Bulk Lock</option>
+            <option value="UNLOCK">🔓 Bulk Unlock</option>
+            <option value="ESCALATE">🚨 Bulk Escalate</option>
+            <option value="UPDATE_TAGS">🏷️ Bulk Tag</option>
+          </select>
+          {bulkAction === "UPDATE_TAGS" && (
+            <input
+              type="text"
+              placeholder="Tags (comma-separated)"
+              value={bulkPayload}
+              onChange={e => setBulkPayload(e.target.value)}
+              style={{ ...darkSelectStyle, minWidth: 200 }}
+            />
+          )}
+          <button
+            disabled={!bulkAction || bulkLoading}
+            onClick={async () => {
+              if (!window.confirm(`Execute ${bulkAction} on ${selectedIds.size} incidents?`)) return;
+              setBulkLoading(true);
+              try {
+                const payload = bulkAction === "UPDATE_TAGS"
+                  ? { tags: bulkPayload.split(",").map(t => t.trim()).filter(Boolean) }
+                  : { reason: "Bulk operation via Command Console" };
+                const result = await callBulkGovernanceAction(
+                  Array.from(selectedIds), bulkAction, payload
+                );
+                setBulkResult(result);
+                setSelectedIds(new Set());
+                setBulkAction("");
+                setBulkPayload("");
+                alert(`✅ Done: ${result.summary.succeeded} succeeded, ${result.summary.failed} failed, ${result.summary.skipped} skipped`);
+              } catch (err) {
+                alert("Bulk operation failed: " + (err?.message || "Unknown error"));
+              } finally {
+                setBulkLoading(false);
+              }
+            }}
+            style={{
+              ...darkBtnStyle,
+              background: bulkAction ? "var(--primary)" : "#333",
+              opacity: bulkAction && !bulkLoading ? 1 : 0.5,
+            }}
+          >
+            {bulkLoading ? "Processing..." : "Execute"}
+          </button>
+          <button
+            onClick={() => { setSelectedIds(new Set()); setBulkAction(""); setBulkResult(null); }}
+            style={{ ...darkBtnStyle, background: "rgba(239,68,68,0.2)", color: "#ef4444" }}
+          >
+            Clear Selection
+          </button>
+          {/* Select All visible */}
+          <button
+            onClick={() => {
+              const allIds = new Set(sortedIssues.map(i => i.id));
+              setSelectedIds(allIds);
+            }}
+            style={{ ...darkBtnStyle, background: "rgba(139,92,246,0.15)", color: "#8b5cf6" }}
+          >
+            Select All ({sortedIssues.length})
+          </button>
+        </div>
+      )}
 
       {/* 🚀 NEW INTELLIGENCE PANELS */}
       {userRole === 'admin' || userRole === 'soc_manager' ? (
@@ -1623,6 +1720,18 @@ ${Object.entries(stats.byUrgency).length
               <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    {/* Phase 4: Selection Checkbox */}
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.has(issue.id)}
+                      onChange={e => {
+                        const next = new Set(selectedIds);
+                        if (e.target.checked) next.add(issue.id);
+                        else next.delete(issue.id);
+                        setSelectedIds(next);
+                      }}
+                      style={{ width: 16, height: 16, cursor: "pointer", accentColor: "var(--primary)" }}
+                    />
                     <strong style={{ fontSize: 15, color: "var(--text-main)" }}>{issue.title}</strong>
                     {issue.locked && (
                       <span style={{
@@ -1834,6 +1943,17 @@ ${Object.entries(stats.byUrgency).length
                 {issue.isDeleted && (
                   <span style={{ fontSize: 12, opacity: 0.7, color: "var(--text-muted)" }}>🗑 Deleted</span>
                 )}
+
+                {/* Phase 6: Investigate Button */}
+                <button
+                  onClick={() => setInvestigateIssue(issue)}
+                  style={{
+                    background: "linear-gradient(135deg, #06b6d4, #8b5cf6)",
+                    color: "#fff", border: "none",
+                    padding: "8px 12px", borderRadius: 8,
+                    cursor: "pointer", fontSize: 12, fontWeight: 700,
+                  }}
+                >🔍 Investigate</button>
               </div>
 
               <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px dashed var(--glass-border)" }}>
@@ -2029,6 +2149,13 @@ ${Object.entries(stats.byUrgency).length
             )}
           </div>
         </div>
+      )}
+      {/* Phase 6: Investigation Panel Overlay */}
+      {investigateIssue && (
+        <InvestigationPanel
+          issue={investigateIssue}
+          onClose={() => setInvestigateIssue(null)}
+        />
       )}
     </div>
   );

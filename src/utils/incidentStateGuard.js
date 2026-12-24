@@ -264,5 +264,14 @@ export const STATUS_LABELS = {
   contained: "Contained",
   false_positive: "False Positive",
   resolved: "Resolved",
-  reopened: "Reopened"
+  reopened: "Reopened",
+  // Phase 2: governance post-resolution states
+  pir_pending: "PIR Pending",
+  rca_pending: "RCA Pending",
+  rca_completed: "RCA Completed",
+  risk_accepted: "Risk Accepted",
+  threat_hunt: "Threat Hunt",
 };
+
+// ── Phase 2: Re-export from riskEngine for convenience ────────────────────
+export { ATTACK_STAGES, ATTACK_STAGE_OPTIONS, getRiskPill, getAttackStageDisplay, getMitreInfo, getIncidentAging } from "./riskEngine";

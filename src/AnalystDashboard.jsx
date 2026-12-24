@@ -416,31 +416,27 @@ export default function AnalystDashboard() {
     return () => clearInterval(t);
   }, []);
 
-  // 🔹 FETCH ALL USERS DATA FOR DISPLAY
+  // 🔹 FETCH ALL USERS DATA FOR DISPLAY (REAL-TIME)
   useEffect(() => {
-    const fetchUsersData = async () => {
-      try {
-        // Import needed functions
-        const { getDocs, collection } = await import("firebase/firestore");
-        
-        const usersSnapshot = await getDocs(collection(db, "users"));
+    const unsubscribe = onSnapshot(
+      collection(db, "users"),
+      (snapshot) => {
         const users = {};
-        
-        usersSnapshot.forEach(doc => {
+        snapshot.forEach(doc => {
           users[doc.id] = {
             uid: doc.id,
             ...doc.data()
           };
         });
-        
         setUsersData(users);
-        console.log("👥 Users data loaded for display:", Object.keys(users).length, "users");
-      } catch (error) {
-        console.error("❌ Error fetching users data:", error);
+        console.log("REALTIME UPDATE: Users data loaded for display:", Object.keys(users).length, "users");
+      },
+      (error) => {
+        console.error("Firestore listener error (users):", error);
       }
-    };
-    
-    fetchUsersData();
+    );
+
+    return () => unsubscribe();
   }, []);
 
   // 🔹 ALERT SYSTEM - Generate alerts for important events
@@ -542,7 +538,10 @@ export default function AnalystDashboard() {
       // 🔹 STEP 2 — Set up incident listener separately
       // This will be re-run when analystTeam changes
       return () => {
-        // Cleanup function will be called when component unmounts or analystTeam changes
+        // Cleanup auth listener when component unmounts
+        if (unsubAuth) {
+          unsubAuth();
+        }
       };
     });
   }, []);
@@ -675,9 +674,9 @@ export default function AnalystDashboard() {
     }
   };
 
-  // 🔹 1 — Create adjustSeverity Function
+  // PHASE 1 FIX: adjustSeverity — urgency is in Tier 3b allowlist (safe direct write)
+  // but statusHistory/investigationHistory removed (only Cloud Functions write those)
   const adjustSeverity = async (issueId, newUrgency) => {
-    // Check if incident is locked
     const issueRef = doc(db, "issues", issueId);
     const issueSnap = await getDoc(issueRef);
     const issue = issueSnap.data();
@@ -689,25 +688,17 @@ export default function AnalystDashboard() {
     try {
       await updateDoc(doc(db, "issues", issueId), {
         urgency: newUrgency,
-        severityAdjustedBy: auth.currentUser?.uid,
-        statusHistory: arrayUnion({
-          status: "severity_adjusted",
-          at: Timestamp.now(),
-          note: `Urgency changed to ${newUrgency}` 
-        }),
-        investigationHistory: arrayUnion({
-          action: "severity_changed",
-          by: auth.currentUser?.uid,
-          at: Timestamp.now()
-        }),
         updatedAt: serverTimestamp()
       });
+      setToast(`✅ Urgency updated to ${newUrgency}`);
     } catch (err) {
       console.error("Severity adjustment failed", err);
+      alert("Severity adjustment failed: " + (err?.message || "Unknown error"));
     }
   };
 
-  // ✅ FIXED — updateTriageStatus (Bug #11: only updated triageStatus, not main status field)
+  // PHASE 1 FIX: updateTriageStatus — triageStatus is in Tier 3b allowlist (safe direct write)
+  // but when status sync is needed (confirmed_threat/false_positive), route through CF
   const updateTriageStatus = async (issueId, newStatus) => {
     const issueRef = doc(db, "issues", issueId);
     const issueSnap = await getDoc(issueRef);
@@ -718,74 +709,47 @@ export default function AnalystDashboard() {
       return;
     }
     
-    // BUG FIX #11: Also update the main 'status' field for key triage decisions
-    const updateData = {
-      triageStatus: newStatus,
-      statusHistory: arrayUnion({
-        status: newStatus,
-        at: Timestamp.now(),
-        note: `Triage marked as ${newStatus}` 
-      }),
-      investigationHistory: arrayUnion({
-        action: "triage_updated",
-        by: auth.currentUser?.uid,
-        at: Timestamp.now()
-      }),
-      updatedAt: serverTimestamp()
-    };
-    
-    // Sync status for key triage decisions
-    if (newStatus === "confirmed_threat") {
-      updateData.status = "confirmed_threat";
-    } else if (newStatus === "false_positive") {
-      updateData.status = "false_positive";
+    // For status-changing triage decisions, route through Cloud Function
+    if (newStatus === "confirmed_threat" || newStatus === "false_positive") {
+      try {
+        const note = `Triage marked as ${newStatus}`;
+        await callUpdateIncidentStatus(issueId, newStatus, note);
+        setToast(`✅ Triage: ${newStatus}`);
+      } catch (err) {
+        console.error("Triage status update failed", err);
+        alert("Triage update failed: " + (err?.message || "Unknown error"));
+      }
+      return;
     }
-    // Note: "in_review" keeps original status; triageStatus is separate from lifecycle status
     
+    // For non-status-changing triage updates (e.g. in_review), safe direct write
     try {
-      await updateDoc(doc(db, "issues", issueId), updateData);
+      await updateDoc(doc(db, "issues", issueId), {
+        triageStatus: newStatus,
+        updatedAt: serverTimestamp()
+      });
+      setToast(`✅ Triage updated to ${newStatus}`);
     } catch (err) {
       console.error("Triage update failed", err);
     }
   };
 
-  // 🔹 1 — Add requestContainment Function (Fixed)
+  // PHASE 1 FIX: requestContainment — replaced direct updateDoc with Cloud Function
+  // callEscalateIncident handles L2→IR escalation request via server-side state machine
   const requestContainment = async (issueId) => {
-    // Check if incident is locked
-    const issueRef = doc(db, "issues", issueId);
-    const issueSnap = await getDoc(issueRef);
-    const issue = issueSnap.data();
-    
-    // Step 3 — Integrate Guard Into Status Updates
-    const validation = validateTransition(issue.status, "escalation_pending");
-    if (!validation.valid) {
-      alert(validation.error);
-      return;
-    }
-    
-    if (issue.locked === true) {
-      alert("🔒 Governance Lock Active. Action restricted.");
-      return;
-    }
     try {
-      await updateDoc(doc(db, "issues", issueId), {
-        // STEP 1 — Create escalation request for IR containment
-        status: "escalation_pending",
-        escalationRequested: true,
-        escalationApproved: false,
-        escalationDenied: false,
-        escalationRequestedBy: auth.currentUser?.email,
-        escalationRequestedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-        statusHistory: arrayUnion({
-          status: "ESCALATION_REQUESTED",
-          note: `Escalation to IR requested by ${auth.currentUser?.email}`,
-          at: Timestamp.now()
-        })
-      });
-      setToast("🚨 Escalation request submitted to SOC Manager for approval");
+      const result = await callEscalateIncident(issueId);
+      setToast(result.message || "🚨 Escalation request submitted to SOC Manager for approval");
     } catch (err) {
-      console.error("Containment request failed", err);
+      const msg = err?.message || "Escalation request failed";
+      if (err?.code === "permission-denied") {
+        alert("🔒 " + msg);
+      } else if (err?.code === "failed-precondition") {
+        alert("⚠️ " + msg);
+      } else {
+        alert("❌ " + msg);
+      }
+      console.error("requestContainment error:", err);
     }
   };
 

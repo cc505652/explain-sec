@@ -118,6 +118,9 @@ export default function IssueList() {
 
         // ✅ hide deleted issues from students
         setIssues(data.filter((i) => !i.isDeleted));
+        console.log("REALTIME UPDATE: IssueList updated", data.length);
+      }, (error) => {
+        console.error("Firestore listener error (IssueList):", error);
       });
 
       return () => unsubscribeSnapshot();

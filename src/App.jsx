@@ -7,10 +7,12 @@ import AnalystDashboard from "./AnalystDashboard"; // SOC Analyst Console
 import AdminDashboard from "./AdminDashboard"; // Admin Dashboard
 import SOCManager_CommandConsole from "./SOCManager_CommandConsole"; // SOC Manager Console
 import SOCManagerDashboard from "./SOCManagerDashboard"; // SOC Manager Dashboard
+import AnalyticsPanel from "./components/AnalyticsPanel"; // Phase 3: Analytics
 import Logout from "./Logout";
 import { auth, db } from "./firebase";
 import { doc, getDoc, setDoc, serverTimestamp } from "firebase/firestore";
 import { signOut } from "firebase/auth";
+import { normalizeRole } from "./utils/normalizeRole";
 
 function AppContent() {
   const [role, setRole] = useState(null);
@@ -30,9 +32,9 @@ function AppContent() {
       if (snap.exists()) {
         // Wait for user profile to load before routing
         const userData = snap.data();
-        const userRole = userData.role;
+        const userRole = normalizeRole(userData.role);
         const userStatus = userData.status || 'active';
-        
+
         // Check if user status allows login
         if (userStatus === 'suspended') {
           // Sign out the user and show error
@@ -41,7 +43,7 @@ function AppContent() {
           setRole(null);
           return;
         }
-        
+
         if (userStatus === 'inactive') {
           // Sign out the user and show error
           await signOut(auth);
@@ -49,25 +51,22 @@ function AppContent() {
           setRole(null);
           return;
         }
-        
+
         setRole(userRole);
-        
+
         // Role-based redirects - only redirect if not already on a valid route
-        if (userRole === "admin" && location.pathname !== "/admin") {
+        const normalizedRole = normalizeRole(userRole);
+        const adminRoutes = ['/admin', '/analytics', '/command-console'];
+        const managerRoutes = ['/soc-manager', '/command-console', '/analytics'];
+        const analystRoles = ['soc_l1', 'soc_l2', 'ir', 'threat_hunter'];
+
+        if (normalizedRole === "admin" && !adminRoutes.includes(location.pathname)) {
           navigate("/admin");
-        } else if (userRole === "soc_manager" && location.pathname !== "/soc-manager" && location.pathname !== "/command-console") {
+        } else if (normalizedRole === "soc_manager" && !managerRoutes.includes(location.pathname)) {
           navigate("/soc-manager");
-        } else if (userRole === "analyst" && location.pathname !== "/") {
+        } else if (analystRoles.includes(normalizedRole) && location.pathname !== "/") {
           navigate("/");
-        } else if (userRole === "student" && location.pathname !== "/") {
-          navigate("/");
-        } else if (userRole === "ir" && location.pathname !== "/") {
-          navigate("/");
-        } else if (userRole === "threat_hunter" && location.pathname !== "/") {
-          navigate("/");
-        } else if (userRole === "soc_l1" && location.pathname !== "/") {
-          navigate("/");
-        } else if (userRole === "soc_l2" && location.pathname !== "/") {
+        } else if (normalizedRole === "student" && location.pathname !== "/") {
           navigate("/");
         }
       } else {
@@ -86,10 +85,10 @@ function AppContent() {
     });
 
     return () => unsub();
-  }, [navigate, location]);
+  }, [navigate]);
 
   if (!role) {
-    return <Login onLogin={() => {}} />;
+    return <Login onLogin={() => { }} />;
   }
 
   console.log("CURRENT USER ROLE:", role);
@@ -101,9 +100,10 @@ function AppContent() {
           <Route path="/admin" element={<AdminDashboard />} />
           <Route path="/soc-manager" element={<SOCManagerDashboard />} />
           <Route path="/command-console" element={<SOCManager_CommandConsole />} />
+          <Route path="/analytics" element={<AnalyticsPanel userRole={role} />} />
         </Routes>
 
-        {role === "student" && (
+        {normalizeRole(role) === "student" && (
           <>
             <SubmitIssue />
             <hr />
@@ -112,12 +112,12 @@ function AppContent() {
         )}
 
         {/* SOC ANALYST CONSOLE - For all operational roles */}
-        {(role === "analyst" || role === "ir" || role === "threat_hunter" || role === "soc_l1" || role === "soc_l2") && (
+        {(normalizeRole(role) === "analyst" || normalizeRole(role) === "incident_response" || normalizeRole(role) === "threat_hunter" || normalizeRole(role) === "soc_l1" || normalizeRole(role) === "soc_l2") && (
           <AnalystDashboard />
         )}
 
         {/* SOC MANAGER CONSOLE */}
-        {role === "admin" && null}
+        {normalizeRole(role) === "admin" && null}
 
       </div>
       <Logout />

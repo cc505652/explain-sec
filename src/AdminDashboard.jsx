@@ -23,29 +23,30 @@ import {
 } from 'firebase/auth';
 import { initializeApp, getApps } from "firebase/app";
 import { getAuth } from "firebase/auth";
-import { auth, db } from './firebase';
+import { auth, db, app as firebaseApp } from './firebase';
 import { callUpdateRole } from './utils/socFunctions';
+import { normalizeRole } from './utils/normalizeRole';
 
-// Import the actual firebase config
-const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || "campusops-plus.firebaseapp.com",
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || "campusops-plus",
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || "campusops-plus.firebasestorage.app",
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "1045675352740",
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || "1:1045675352740:web:4dfeecfbffe121a8967c31",
-  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || "G-00WHD7EFK5"
+// Role types mapping for conditional form fields
+const ROLE_TYPES = {
+  admin: "admin",
+  soc_manager: "manager",
+  soc_l1: "analyst",
+  soc_l2: "analyst",
+  ir: "analyst",
+  threat_hunter: "analyst",
+  student: "student"
 };
 
 // SECURITY FIX (VULN-18): Guard against duplicate initialization on HMR (hot module reload)
-// getApps() returns currently initialized Firebase apps; reuse if 'SecondaryApp' already exists
+// Use centralized Firebase app from firebase.js to prevent project reference conflicts
 const secondaryApp = getApps().find(a => a.name === "SecondaryApp")
-  || initializeApp(firebaseConfig, "SecondaryApp");
+  || initializeApp(firebaseApp.options, "SecondaryApp");
 const secondaryAuth = getAuth(secondaryApp);
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
-  
+
   // All useState hooks must be called first - NO conditional logic before any useState
   const [activeTab, setActiveTab] = useState('users');
   const [users, setUsers] = useState([]);
@@ -76,7 +77,7 @@ export default function AdminDashboard() {
       }
     },
     soc_l2: {
-      name: "SOC Analyst L2", 
+      name: "SOC Analyst L2",
       enabledModules: ["incident_management", "containment"],
       permissions: {
         view_incidents: true,
@@ -152,7 +153,7 @@ export default function AdminDashboard() {
   const GROUP_PERMISSIONS = {
     incident_management: [
       "view_incidents",
-      "start_triage", 
+      "start_triage",
       "confirm_threat",
       "mark_false_positive",
       "escalate_to_l2",
@@ -164,7 +165,7 @@ export default function AdminDashboard() {
     ],
     containment: [
       "request_containment",
-      "execute_containment", 
+      "execute_containment",
       "approve_containment",
       "block_ip",
       "isolate_host",
@@ -178,7 +179,7 @@ export default function AdminDashboard() {
     ],
     governance: [
       "view_audit_logs",
-      "view_reports", 
+      "view_reports",
       "view_analytics",
       "export_logs"
     ],
@@ -202,55 +203,55 @@ export default function AdminDashboard() {
   });
 
   const [rolePermissions, setRolePermissions] = useState({
-  // Permission groups
-  permission_groups: {
-    incident_management: false,
-    threat_hunting: false,
-    containment: false,
-    governance: false,
-    system_admin: false
-  },
-  // Individual permissions
-  permissions: {
-    // Incident Management
-    view_incidents: false,
-    start_triage: false,
-    confirm_threat: false,
-    mark_false_positive: false,
-    escalate_to_l2: false,
-    escalate_to_ir: false,
-    request_containment: false,
-    execute_containment: false,
-    resolve_incident: false,
-    lock_incident: false,
-    approve_containment: false,
-    
-    // Threat Hunting
-    run_hunting_queries: false,
-    create_queries: false,
-    view_threat_intel: false,
-    pivot_search: false,
-    
-    // Governance
-    view_audit_logs: false,
-    view_reports: false,
-    view_analytics: false,
-    export_logs: false,
-    
-    // System Admin
-    manage_users: false,
-    manage_roles: false,
-    manage_soc_config: false,
-    manage_playbooks: false,
-    
-    // Containment
-    block_ip: false,
-    isolate_host: false,
-    disable_user_account: false
-  },
-  // Scope
-  scope: 'unassigned'
-});
+    // Permission groups
+    permission_groups: {
+      incident_management: false,
+      threat_hunting: false,
+      containment: false,
+      governance: false,
+      system_admin: false
+    },
+    // Individual permissions
+    permissions: {
+      // Incident Management
+      view_incidents: false,
+      start_triage: false,
+      confirm_threat: false,
+      mark_false_positive: false,
+      escalate_to_l2: false,
+      escalate_to_ir: false,
+      request_containment: false,
+      execute_containment: false,
+      resolve_incident: false,
+      lock_incident: false,
+      approve_containment: false,
+
+      // Threat Hunting
+      run_hunting_queries: false,
+      create_queries: false,
+      view_threat_intel: false,
+      pivot_search: false,
+
+      // Governance
+      view_audit_logs: false,
+      view_reports: false,
+      view_analytics: false,
+      export_logs: false,
+
+      // System Admin
+      manage_users: false,
+      manage_roles: false,
+      manage_soc_config: false,
+      manage_playbooks: false,
+
+      // Containment
+      block_ip: false,
+      isolate_host: false,
+      disable_user_account: false
+    },
+    // Scope
+    scope: 'unassigned'
+  });
 
   // SOC Configuration
   const [socConfig, setSocConfig] = useState({
@@ -276,10 +277,10 @@ export default function AdminDashboard() {
     try {
       const rolesRef = collection(db, 'roles');
       const rolesSnapshot = await getDocs(rolesRef);
-      
+
       if (rolesSnapshot.empty) {
         console.log('🌱 Seeding default roles...');
-        
+
         const defaultRoles = [
           {
             id: 'soc_l1',
@@ -348,26 +349,27 @@ export default function AdminDashboard() {
   // BUG FIX #14: Admin check no longer depends on roles collection existence
   // Falls back to direct role check if roles collection is unavailable
   const checkIfUserIsAdmin = async (userRole) => {
-    // Direct role check first (works even without roles collection seeded)
-    if (userRole === 'admin') return true;
+    // Normalize role before checking
+    const normalizedRole = normalizeRole(userRole);
     
+    // Direct role check first (works even without roles collection seeded)
+    if (normalizedRole === 'admin') return true;
+
     try {
-      const roleDoc = await getDoc(doc(db, 'roles', userRole));
+      const roleDoc = await getDoc(doc(db, 'roles', normalizedRole));
       if (!roleDoc.exists()) {
         // roles collection not seeded yet — trust the direct role field
-        console.log(`Role ${userRole} not found in roles collection; falling back to role field`);
-        return userRole === 'admin';
+        console.log(`Role ${normalizedRole} not found in roles collection; falling back to role field`);
+        return normalizedRole === 'admin';
       }
-      
       const roleData = roleDoc.data();
       const hasSystemAdmin = roleData.enabledModules?.includes('system_admin') || false;
-      
-      console.log(`User role: ${userRole}, has system_admin: ${hasSystemAdmin}`);
+      console.log(`User role: ${normalizedRole}, has system_admin: ${hasSystemAdmin}`);
       return hasSystemAdmin;
     } catch (error) {
-      console.error('Error checking user admin status:', error);
       // On Firestore error, fall back to direct role check
-      return userRole === 'admin';
+      console.error('Error checking admin role:', error);
+      return normalizedRole === 'admin';
     }
   };
 
@@ -390,10 +392,10 @@ export default function AdminDashboard() {
         }
 
         const userData = userDoc.data();
-        
+
         // Check if user has admin privileges by checking against roles collection
         const isAdmin = await checkIfUserIsAdmin(userData.role);
-        
+
         if (!isAdmin) {
           console.error('Access denied: User does not have admin privileges');
           // Redirect to appropriate dashboard based on role
@@ -413,10 +415,10 @@ export default function AdminDashboard() {
         // User is authorized - set states and load data
         setUserRole(userData.role);
         setIsAuthorized(true);
-        
+
         // Load all dashboard data
         await loadDashboardData();
-        
+
         setLoading(false);
       } catch (error) {
         console.error('Error initializing dashboard:', error);
@@ -453,18 +455,18 @@ export default function AdminDashboard() {
     try {
       // Seed default roles first
       await seedDefaultRoles();
-      
+
       // Load all data with real-time listeners
       const usersUnsubscribe = await loadUsers();
       const rolesUnsubscribe = await loadRoles();
       const logsUnsubscribe = await loadAuditLogs();
-      
+
       // Load one-time data
       await Promise.all([
         loadWorkforceAnalytics(),
         loadSocConfig()
       ]);
-      
+
       // Store unsubscribe functions for cleanup
       setUnsubscribeFunctions({
         users: usersUnsubscribe,
@@ -497,10 +499,30 @@ export default function AdminDashboard() {
       // Set up real-time listener for roles collection
       const unsubscribe = onSnapshot(collection(db, 'roles'), (snapshot) => {
         const rolesData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        setRoles(rolesData);
-        console.log('📋 Roles updated in real-time:', rolesData.map(r => r.name));
+        
+        // Filter roles to remove duplicates - keep only canonical normalized IDs
+        const normalizedRolesMap = new Map();
+        rolesData.forEach(role => {
+          const normalizedId = normalizeRole(role.id);
+          if (normalizedId) {
+            // If we already have this normalized role, keep the one with matching normalized ID
+            if (normalizedRolesMap.has(normalizedId)) {
+              const existing = normalizedRolesMap.get(normalizedId);
+              // Prefer the role whose ID matches the normalized version
+              if (role.id === normalizedId) {
+                normalizedRolesMap.set(normalizedId, role);
+              }
+            } else {
+              normalizedRolesMap.set(normalizedId, role);
+            }
+          }
+        });
+        
+        const filteredRoles = Array.from(normalizedRolesMap.values());
+        setRoles(filteredRoles);
+        console.log('📋 Roles updated in real-time (filtered):', filteredRoles.map(r => r.name));
       });
-      
+
       // Store unsubscribe function for cleanup
       return unsubscribe;
     } catch (error) {
@@ -521,25 +543,31 @@ export default function AdminDashboard() {
     }
   };
 
-  const loadWorkforceAnalytics = async () => {
-    try {
-      const usersSnapshot = await getDocs(collection(db, 'users'));
-      const allUsers = usersSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      
-      const totalAnalysts = allUsers.filter(user => user.role === 'analyst').length;
-      const activeAnalysts = allUsers.filter(user => user.role === 'analyst' && user.status === 'active').length;
-      
-      // Calculate incidents per analyst (simplified - would need incidents collection data)
-      const incidentsPerAnalyst = await calculateIncidentsPerAnalyst(allUsers);
-      
-      setWorkforceAnalytics({
-        totalAnalysts,
-        activeAnalysts,
-        incidentsPerAnalyst
-      });
-    } catch (error) {
-      console.error('Error loading workforce analytics:', error);
-    }
+  const loadWorkforceAnalytics = () => {
+    const unsubscribe = onSnapshot(
+      collection(db, 'users'),
+      (snapshot) => {
+        const allUsers = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+
+        const totalAnalysts = allUsers.filter(user => user.role === 'analyst').length;
+        const activeAnalysts = allUsers.filter(user => user.role === 'analyst' && user.status === 'active').length;
+
+        // Calculate incidents per analyst (simplified - would need incidents collection data)
+        const incidentsPerAnalyst = calculateIncidentsPerAnalyst(allUsers);
+
+        setWorkforceAnalytics({
+          totalAnalysts,
+          activeAnalysts,
+          incidentsPerAnalyst
+        });
+        console.log("REALTIME UPDATE: Workforce analytics updated");
+      },
+      (error) => {
+        console.error("Firestore listener error (workforce analytics):", error);
+      }
+    );
+
+    return unsubscribe;
   };
 
   const calculateIncidentsPerAnalyst = async (users) => {
@@ -563,18 +591,13 @@ export default function AdminDashboard() {
     }
   };
 
+  // PHASE 1 FIX: logAuditAction — client writes to audit_logs are BLOCKED by Firestore rules
+  // (create: false, update: false, delete: false — unconditional).
+  // Real audit entries are written server-side by Cloud Functions via Admin SDK.
+  // This is now a console-only log for debugging; the actual audit trail comes from CFs.
   const logAuditAction = async (action, targetUser = null) => {
-    try {
-      await setDoc(doc(collection(db, 'audit_logs')), {
-        action,
-        performedBy: auth.currentUser?.uid,
-        performedByEmail: auth.currentUser?.email,
-        targetUser,
-        timestamp: serverTimestamp()
-      });
-    } catch (error) {
-      console.error('Error logging audit action:', error);
-    }
+    console.log(`📋 [AUDIT] ${action}`, { performedBy: auth.currentUser?.uid, targetUser });
+    // Note: audit_logs collection is immutable from client. Cloud Functions handle real audit writes.
   };
 
   const showToast = (message) => {
@@ -583,108 +606,140 @@ export default function AdminDashboard() {
   };
 
   const createUser = async () => {
-  let originalUser = null;
-  let adminEmail = null;
-  
-  try {
-    // Store the current admin user info
-    originalUser = auth.currentUser;
-    
-    if (!originalUser) {
-      throw new Error('No admin user session found');
-    }
+    let originalUser = null;
+    let adminEmail = null;
 
-    adminEmail = originalUser.email;
-
-    // Validate role before creating user
-    const validRole = roles.find(r => r.id === newUser.role);
-    if (!validRole) {
-      throw new Error(`Invalid role selected: ${newUser.role}. Role must exist in the roles collection.`);
-    }
-    console.log(`✅ Creating user with valid role: ${validRole.name} (${validRole.id})`);
-
-    // Create Firebase Auth user using secondary auth instance
-    const userCredential = await createUserWithEmailAndPassword(secondaryAuth, newUser.email, newUser.password);
-    const uid = userCredential.user.uid;
-
-    // Create Firestore user document
-    await setDoc(doc(db, 'users', uid), {
-      name: newUser.name,
-      email: newUser.email,
-      role: newUser.role,
-      team: newUser.team,
-      analystLevel: newUser.analystLevel,
-      status: newUser.status,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp()
-    });
-
-    // Log audit action
-    await logAuditAction('user_created', uid);
-
-    // Sign out from secondary auth to cleanup session
-    await signOut(secondaryAuth);
-
-    // Check if admin session is still active
-    const currentUser = auth.currentUser;
-    if (!currentUser || currentUser.uid !== originalUser.uid) {
-      console.warn('Admin session changed during user creation');
-      showToast('User created successfully. Please verify your admin session.');
-    } else {
-      showToast('User created successfully!');
-    }
-
-    // Reset form
-    setNewUser({
-      name: '',
-      email: '',
-      password: '',
-      role: 'analyst',
-      team: 'soc_l1',
-      analystLevel: 'L1',
-      status: 'active'
-    });
-    setShowCreateUser(false);
-
-  } catch (error) {
-    console.error('Error creating user:', error);
-    
-    // Cleanup secondary auth in case of error
     try {
-      await signOut(secondaryAuth);
-    } catch (cleanupError) {
-      console.error('Error cleaning up secondary auth:', cleanupError);
-    }
-    
-    if (error.code === 'auth/email-already-in-use') {
-      showToast('Error: Email already exists in Firebase Auth');
-    } else if (error.code === 'auth/weak-password') {
-      showToast('Error: Password is too weak');
-    } else if (error.code === 'auth/invalid-email') {
-      showToast('Error: Invalid email format');
-    } else {
-      showToast('Error creating user: ' + error.message);
-    }
-    
-    // Check if admin session was lost
-    setTimeout(() => {
-      const currentUser = auth.currentUser;
-      if (!currentUser || currentUser.uid !== originalUser?.uid) {
-        showToast('Session disrupted. You may need to log in again.');
+      // Store the current admin user info
+      originalUser = auth.currentUser;
+
+      if (!originalUser) {
+        throw new Error('No admin user session found');
       }
-    }, 1000);
-  }
-};
+
+      adminEmail = originalUser.email;
+
+      // Validate role before creating user
+      const normalizedRole = normalizeRole(newUser.role);
+      const validRole = roles.find(r => r.id === normalizedRole);
+      if (!validRole) {
+        throw new Error(`Invalid role selected: ${newUser.role} (normalized: ${normalizedRole}). Role must exist in the roles collection.`);
+      }
+      console.log(`✅ Creating user with valid role: ${validRole.name} (${validRole.id})`);
+
+      // Conditional validation for analyst roles
+      const roleType = ROLE_TYPES[normalizedRole];
+      if (roleType === "analyst") {
+        if (!newUser.team) {
+          throw new Error('Team is required for analyst roles');
+        }
+        if (!newUser.analystLevel) {
+          throw new Error('Analyst Level is required for analyst roles');
+        }
+      }
+
+      // Create Firebase Auth user using secondary auth instance
+      const userCredential = await createUserWithEmailAndPassword(secondaryAuth, newUser.email, newUser.password);
+      const uid = userCredential.user.uid;
+
+      // Create Firestore user document with normalized role
+      const userData = {
+        name: newUser.name,
+        email: newUser.email,
+        role: normalizedRole,
+        status: newUser.status,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      };
+
+      // Only add team and analystLevel for analyst roles
+      if (roleType === "analyst") {
+        userData.team = newUser.team;
+        userData.analystLevel = newUser.analystLevel;
+      }
+
+      await setDoc(doc(db, 'users', uid), userData);
+
+      // Log audit action
+      await logAuditAction('user_created', uid);
+
+      // Sign out from secondary auth to cleanup session
+      await signOut(secondaryAuth);
+
+      // Check if admin session is still active
+      const currentUser = auth.currentUser;
+      if (!currentUser || currentUser.uid !== originalUser.uid) {
+        console.warn('Admin session changed during user creation');
+        showToast('User created successfully. Please verify your admin session.');
+      } else {
+        showToast('User created successfully!');
+      }
+
+      // Reset form
+      setNewUser({
+        name: '',
+        email: '',
+        password: '',
+        role: 'analyst',
+        team: 'soc_l1',
+        analystLevel: 'L1',
+        status: 'active'
+      });
+      setShowCreateUser(false);
+
+    } catch (error) {
+      console.error('Error creating user:', error);
+
+      // Cleanup secondary auth in case of error
+      try {
+        await signOut(secondaryAuth);
+      } catch (cleanupError) {
+        console.error('Error cleaning up secondary auth:', cleanupError);
+      }
+
+      if (error.code === 'auth/email-already-in-use') {
+        showToast('Error: Email already exists in Firebase Auth');
+      } else if (error.code === 'auth/weak-password') {
+        showToast('Error: Password is too weak');
+      } else if (error.code === 'auth/invalid-email') {
+        showToast('Error: Invalid email format');
+      } else {
+        showToast('Error creating user: ' + error.message);
+      }
+
+      // Check if admin session was lost
+      setTimeout(() => {
+        const currentUser = auth.currentUser;
+        if (!currentUser || currentUser.uid !== originalUser?.uid) {
+          showToast('Session disrupted. You may need to log in again.');
+        }
+      }, 1000);
+    }
+  };
 
   const updateUser = async (userId, updates) => {
     try {
       // Validate role if it's being updated
       if (updates.role) {
-        const validRole = roles.find(r => r.id === updates.role);
+        const normalizedRole = normalizeRole(updates.role);
+        const validRole = roles.find(r => r.id === normalizedRole);
         if (!validRole) {
-          throw new Error(`Invalid role selected: ${updates.role}. Role must exist in the roles collection.`);
+          throw new Error(`Invalid role selected: ${updates.role} (normalized: ${normalizedRole}). Role must exist in the roles collection.`);
         }
         console.log(`✅ Valid role assignment: ${validRole.name} (${validRole.id})`);
+        // Update the role in the updates object to use normalized value
+        updates.role = normalizedRole;
+
+        // Conditional validation for analyst roles
+        const roleType = ROLE_TYPES[normalizedRole];
+        if (roleType === "analyst") {
+          if (!updates.team) {
+            throw new Error('Team is required for analyst roles');
+          }
+          if (!updates.analystLevel) {
+            throw new Error('Analyst Level is required for analyst roles');
+          }
+        }
       }
 
       await updateDoc(doc(db, 'users', userId), {
@@ -721,12 +776,12 @@ export default function AdminDashboard() {
       try {
         // Note: Firebase client SDK has limitations for deleting other users
         // The following attempts to use REST API but may fail due to permissions
-        const apiKey = import.meta.env.VITE_FIREBASE_API_KEY;
-        
+        const apiKey = "AIzaSyCHLXM2zOkE7EHqbvNlUaG6s81nv7Q3eQM";
+
         const currentUser = auth.currentUser;
         if (currentUser) {
           const idToken = await currentUser.getIdToken(true);
-          
+
           const response = await fetch(`https://identitytoolkit.googleapis.com/v1/projects/campusops-plus/accounts:delete?key=${apiKey}`, {
             method: 'POST',
             headers: {
@@ -762,7 +817,7 @@ export default function AdminDashboard() {
       // Check if role already exists
       const roleRef = doc(db, 'roles', roleName);
       const roleSnap = await getDoc(roleRef);
-      
+
       const roleData = {
         roleId: roleName,
         name: roleName.charAt(0).toUpperCase() + roleName.slice(1),
@@ -873,10 +928,10 @@ export default function AdminDashboard() {
   // Loading state check - AFTER all hooks are called
   if (loading || !isAuthorized) {
     return (
-      <div style={{ 
-        display: 'flex', 
-        justifyContent: 'center', 
-        alignItems: 'center', 
+      <div style={{
+        display: 'flex',
+        justifyContent: 'center',
+        alignItems: 'center',
         height: '100vh',
         color: 'var(--text-main)'
       }}>
@@ -887,7 +942,7 @@ export default function AdminDashboard() {
 
   return (
     <div style={{ padding: 16 }}>
-      
+
       {/* Toast Message */}
       {toast && (
         <div
@@ -908,12 +963,12 @@ export default function AdminDashboard() {
       )}
 
       {/* Admin Badge */}
-      <div style={{ 
-        background: "rgba(139, 92, 246, 0.1)", 
-        borderRadius: 12, 
-        padding: 12, 
-        marginBottom: 16, 
-        border: "1px solid rgba(139, 92, 246, 0.3)" 
+      <div style={{
+        background: "rgba(139, 92, 246, 0.1)",
+        borderRadius: 12,
+        padding: 12,
+        marginBottom: 16,
+        border: "1px solid rgba(139, 92, 246, 0.3)"
       }}>
         <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-main)" }}>
           🔐 Logged in as: SOC Administrator | System Management Console
@@ -922,16 +977,16 @@ export default function AdminDashboard() {
 
       {/* Header */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 30 }}>
-        <h1 style={{ 
-          fontSize: "32px", 
-          fontWeight: "bold", 
+        <h1 style={{
+          fontSize: "32px",
+          fontWeight: "bold",
           color: "var(--text-main)",
           margin: 0,
           fontFamily: "var(--font-head)"
         }}>
           SOC Administration
         </h1>
-        
+
       </div>
 
       {/* Navigation Tabs */}
@@ -982,9 +1037,9 @@ export default function AdminDashboard() {
           </div>
 
           {/* Users Table */}
-          <div style={{ 
-            background: "rgba(0, 0, 0, 0.2)", 
-            borderRadius: 12, 
+          <div style={{
+            background: "rgba(0, 0, 0, 0.2)",
+            borderRadius: 12,
             overflow: "hidden",
             border: "1px solid var(--glass-border)"
           }}>
@@ -1007,8 +1062,8 @@ export default function AdminDashboard() {
                     <td style={{ padding: '16px', color: "var(--text-muted)" }}>{user.email || "N/A"}</td>
                     <td style={{ padding: '16px' }}>
                       <span style={{
-                        background: user.role === 'admin' ? 'var(--danger)' : 
-                                   user.role === 'soc_manager' ? 'var(--warning)' : 'var(--primary)',
+                        background: user.role === 'admin' ? 'var(--danger)' :
+                          user.role === 'soc_manager' ? 'var(--warning)' : 'var(--primary)',
                         color: '#fff',
                         padding: '4px 8px',
                         borderRadius: 6,
@@ -1236,9 +1291,9 @@ export default function AdminDashboard() {
       {activeTab === 'audit' && (
         <div className="glass-panel" style={{ padding: 20 }}>
           <h2 style={{ color: "var(--text-main)", margin: "0 0 20px 0" }}>📋 Audit Logs (Last 7 Days)</h2>
-          <div style={{ 
-            background: "rgba(0, 0, 0, 0.2)", 
-            borderRadius: 12, 
+          <div style={{
+            background: "rgba(0, 0, 0, 0.2)",
+            borderRadius: 12,
             overflow: "hidden",
             border: "1px solid var(--glass-border)"
           }}>
@@ -1256,8 +1311,8 @@ export default function AdminDashboard() {
                   <tr key={log.id} style={{ borderBottom: '1px solid var(--glass-border)' }}>
                     <td style={{ padding: '16px', color: "var(--text-main)" }}>
                       <span style={{
-                        background: log.action.includes('deleted') ? 'var(--danger)' : 
-                                   log.action.includes('created') ? 'var(--success)' : 'var(--primary)',
+                        background: log.action.includes('deleted') ? 'var(--danger)' :
+                          log.action.includes('created') ? 'var(--success)' : 'var(--primary)',
                         color: '#fff',
                         padding: '4px 8px',
                         borderRadius: 6,
@@ -1284,7 +1339,7 @@ export default function AdminDashboard() {
       {activeTab === 'config' && (
         <div className="glass-panel" style={{ padding: 20 }}>
           <h2 style={{ color: "var(--text-main)", margin: "0 0 20px 0" }}>🔧 SOC Configuration</h2>
-          
+
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 20 }}>
             {/* SLA Times */}
             <div style={{
@@ -1409,7 +1464,7 @@ export default function AdminDashboard() {
       {activeTab === 'analytics' && (
         <div>
           <h2 style={{ color: "var(--text-main)", margin: "0 0 20px 0" }}>📊 Workforce Analytics</h2>
-          
+
           {/* Analytics Cards */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))", gap: 20, marginBottom: 30 }}>
             <div className="glass-panel" style={{ padding: 20, textAlign: "center" }}>
@@ -1425,9 +1480,9 @@ export default function AdminDashboard() {
           {/* Incidents Per Analyst */}
           <div className="glass-panel" style={{ padding: 20 }}>
             <h3 style={{ color: "var(--text-main)", margin: "0 0 20px 0" }}>📈 Incidents Per Analyst</h3>
-            <div style={{ 
-              background: "rgba(0, 0, 0, 0.2)", 
-              borderRadius: 12, 
+            <div style={{
+              background: "rgba(0, 0, 0, 0.2)",
+              borderRadius: 12,
               overflow: "hidden",
               border: "1px solid var(--glass-border)"
             }}>
@@ -1523,8 +1578,8 @@ export default function AdminDashboard() {
                     onChange={(e) => setNewUser(prev => ({ ...prev, name: e.target.value }))}
                     placeholder="Enter user's full name"
                     style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
+                      width: '100%',
+                      padding: "12px 16px",
                       borderRadius: 8,
                       border: '1px solid var(--glass-border)',
                       background: 'rgba(255,255,255,0.05)',
@@ -1542,8 +1597,8 @@ export default function AdminDashboard() {
                     onChange={(e) => setNewUser(prev => ({ ...prev, email: e.target.value }))}
                     placeholder="user@example.com"
                     style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
+                      width: '100%',
+                      padding: "12px 16px",
                       borderRadius: 8,
                       border: '1px solid var(--glass-border)',
                       background: 'rgba(255,255,255,0.05)',
@@ -1561,8 +1616,8 @@ export default function AdminDashboard() {
                     onChange={(e) => setNewUser(prev => ({ ...prev, password: e.target.value }))}
                     placeholder="Enter secure password"
                     style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
+                      width: '100%',
+                      padding: "12px 16px",
                       borderRadius: 8,
                       border: '1px solid var(--glass-border)',
                       background: 'rgba(255,255,255,0.05)',
@@ -1578,8 +1633,8 @@ export default function AdminDashboard() {
                     value={newUser.role}
                     onChange={(e) => setNewUser(prev => ({ ...prev, role: e.target.value }))}
                     style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
+                      width: '100%',
+                      padding: "12px 16px",
                       borderRadius: 8,
                       border: '1px solid var(--glass-border)',
                       background: 'rgba(255,255,255,0.05)',
@@ -1595,57 +1650,62 @@ export default function AdminDashboard() {
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>TEAM</label>
-                  <select
-                    value={newUser.team}
-                    onChange={(e) => setNewUser(prev => ({ ...prev, team: e.target.value }))}
-                    style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
-                      borderRadius: 8,
-                      border: '1px solid var(--glass-border)',
-                      background: 'rgba(255,255,255,0.05)',
-                      color: 'var(--text-main)',
-                      fontSize: '14px',
-                      transition: 'all 0.2s ease'
-                    }}
-                  >
-                    <option value="soc_l1">SOC L1</option>
-                    <option value="soc_l2">SOC L2</option>
-                    <option value="incident_response">Incident Response</option>
-                    <option value="threat_hunter">Threat Hunter</option>
-                  </select>
-                </div>
-                <div>
-                  <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>ANALYST LEVEL</label>
-                  <select
-                    value={newUser.analystLevel}
-                    onChange={(e) => setNewUser(prev => ({ ...prev, analystLevel: e.target.value }))}
-                    style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
-                      borderRadius: 8,
-                      border: '1px solid var(--glass-border)',
-                      background: 'rgba(255,255,255,0.05)',
-                      color: 'var(--text-main)',
-                      fontSize: '14px',
-                      transition: 'all 0.2s ease'
-                    }}
-                  >
-                    <option value="L1">Level 1</option>
-                    <option value="L2">Level 2</option>
-                    <option value="L3">Level 3</option>
-                  </select>
-                </div>
+                {/* Team field - only for analyst roles */}
+                {ROLE_TYPES[normalizeRole(newUser.role)] === "analyst" && (
+                  <div>
+                    <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>TEAM</label>
+                    <select
+                      value={newUser.team}
+                      onChange={(e) => setNewUser(prev => ({ ...prev, team: e.target.value }))}
+                      style={{
+                        width: '100%',
+                        padding: "12px 16px",
+                        borderRadius: 8,
+                        border: '1px solid var(--glass-border)',
+                        background: 'rgba(255,255,255,0.05)',
+                        color: 'var(--text-main)',
+                        fontSize: '14px',
+                        transition: 'all 0.2s ease'
+                      }}
+                    >
+                      <option value="soc_l1">SOC L1</option>
+                      <option value="soc_l2">SOC L2</option>
+                      <option value="incident_response">Incident Response</option>
+                      <option value="threat_hunter">Threat Hunter</option>
+                    </select>
+                  </div>
+                )}
+                {/* Analyst Level field - only for analyst roles */}
+                {ROLE_TYPES[normalizeRole(newUser.role)] === "analyst" && (
+                  <div>
+                    <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>ANALYST LEVEL</label>
+                    <select
+                      value={newUser.analystLevel}
+                      onChange={(e) => setNewUser(prev => ({ ...prev, analystLevel: e.target.value }))}
+                      style={{
+                        width: '100%',
+                        padding: "12px 16px",
+                        borderRadius: 8,
+                        border: '1px solid var(--glass-border)',
+                        background: 'rgba(255,255,255,0.05)',
+                        color: 'var(--text-main)',
+                        fontSize: '14px',
+                        transition: 'all 0.2s ease'
+                      }}
+                    >
+                      <option value="L1">Level 1</option>
+                      <option value="L2">Level 2</option>
+                    </select>
+                  </div>
+                )}
                 <div>
                   <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>STATUS</label>
                   <select
                     value={newUser.status}
                     onChange={(e) => setNewUser(prev => ({ ...prev, status: e.target.value }))}
                     style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
+                      width: '100%',
+                      padding: "12px 16px",
                       borderRadius: 8,
                       border: '1px solid var(--glass-border)',
                       background: 'rgba(255,255,255,0.05)',
@@ -1765,8 +1825,8 @@ export default function AdminDashboard() {
                     onChange={(e) => setEditingUser(prev => ({ ...prev, name: e.target.value }))}
                     placeholder="Enter user's full name"
                     style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
+                      width: '100%',
+                      padding: "12px 16px",
                       borderRadius: 8,
                       border: '1px solid var(--glass-border)',
                       background: 'rgba(255,255,255,0.05)',
@@ -1782,8 +1842,8 @@ export default function AdminDashboard() {
                     value={editingUser.role || 'student'}
                     onChange={(e) => setEditingUser(prev => ({ ...prev, role: e.target.value }))}
                     style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
+                      width: '100%',
+                      padding: "12px 16px",
                       borderRadius: 8,
                       border: '1px solid var(--glass-border)',
                       background: 'rgba(255,255,255,0.05)',
@@ -1799,58 +1859,62 @@ export default function AdminDashboard() {
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>TEAM</label>
-                  <select
-                    value={editingUser.team || 'soc_l1'}
-                    onChange={(e) => setEditingUser(prev => ({ ...prev, team: e.target.value }))}
-                    style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
-                      borderRadius: 8,
-                      border: '1px solid var(--glass-border)',
-                      background: 'rgba(255,255,255,0.05)',
-                      color: 'var(--text-main)',
-                      fontSize: '14px',
-                      transition: 'all 0.2s ease'
-                    }}
-                  >
-                    <option value="soc_l1">SOC L1</option>
-                    <option value="soc_l2">SOC L2</option>
-                    <option value="incident_response">IR Team</option>
-                    <option value="threat_hunter">Threat Hunter</option>
-                  </select>
-                </div>
-                <div>
-                  <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>ANALYST LEVEL</label>
-                  <select
-                    value={editingUser.analystLevel || 'L1'}
-                    onChange={(e) => setEditingUser(prev => ({ ...prev, analystLevel: e.target.value }))}
-                    style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
-                      borderRadius: 8,
-                      border: '1px solid var(--glass-border)',
-                      background: 'rgba(255,255,255,0.05)',
-                      color: 'var(--text-main)',
-                      fontSize: '14px',
-                      transition: 'all 0.2s ease'
-                    }}
-                  >
-                    <option value="L1">L1</option>
-                    <option value="L2">L2</option>
-                    <option value="IR">IR</option>
-                    <option value="TH">TH</option>
-                  </select>
-                </div>
+                {/* Team field - only for analyst roles */}
+                {ROLE_TYPES[normalizeRole(editingUser.role)] === "analyst" && (
+                  <div>
+                    <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>TEAM</label>
+                    <select
+                      value={editingUser.team || 'soc_l1'}
+                      onChange={(e) => setEditingUser(prev => ({ ...prev, team: e.target.value }))}
+                      style={{
+                        width: '100%',
+                        padding: "12px 16px",
+                        borderRadius: 8,
+                        border: '1px solid var(--glass-border)',
+                        background: 'rgba(255,255,255,0.05)',
+                        color: 'var(--text-main)',
+                        fontSize: '14px',
+                        transition: 'all 0.2s ease'
+                      }}
+                    >
+                      <option value="soc_l1">SOC L1</option>
+                      <option value="soc_l2">SOC L2</option>
+                      <option value="incident_response">IR Team</option>
+                      <option value="threat_hunter">Threat Hunter</option>
+                    </select>
+                  </div>
+                )}
+                {/* Analyst Level field - only for analyst roles */}
+                {ROLE_TYPES[normalizeRole(editingUser.role)] === "analyst" && (
+                  <div>
+                    <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>ANALYST LEVEL</label>
+                    <select
+                      value={editingUser.analystLevel || 'L1'}
+                      onChange={(e) => setEditingUser(prev => ({ ...prev, analystLevel: e.target.value }))}
+                      style={{
+                        width: '100%',
+                        padding: "12px 16px",
+                        borderRadius: 8,
+                        border: '1px solid var(--glass-border)',
+                        background: 'rgba(255,255,255,0.05)',
+                        color: 'var(--text-main)',
+                        fontSize: '14px',
+                        transition: 'all 0.2s ease'
+                      }}
+                    >
+                      <option value="L1">L1</option>
+                      <option value="L2">L2</option>
+                    </select>
+                  </div>
+                )}
                 <div>
                   <label style={{ display: "block", marginBottom: 8, color: "var(--text-muted)", fontSize: "12px", fontWeight: 600 }}>STATUS</label>
                   <select
                     value={editingUser.status || 'active'}
                     onChange={(e) => setEditingUser(prev => ({ ...prev, status: e.target.value }))}
                     style={{
-                      width: '100%', 
-                      padding: "12px 16px", 
+                      width: '100%',
+                      padding: "12px 16px",
                       borderRadius: 8,
                       border: '1px solid var(--glass-border)',
                       background: 'rgba(255,255,255,0.05)',
@@ -2036,10 +2100,10 @@ export default function AdminDashboard() {
                             ...acc,
                             [perm]: roleTemplate.permissions[perm] || false
                           }), {}),
-                          scope: template === 'admin' || template === 'soc_manager' ? 'all' : 
-                                 template === 'soc_l2' ? 'escalated' :
-                                 template === 'ir' ? 'ir_only' :
-                                 template === 'threat_hunter' ? 'all' : 'unassigned'
+                          scope: template === 'admin' || template === 'soc_manager' ? 'all' :
+                            template === 'soc_l2' ? 'escalated' :
+                              template === 'ir' ? 'ir_only' :
+                                template === 'threat_hunter' ? 'all' : 'unassigned'
                         }));
                         console.log(`📋 Loaded template: ${roleTemplate.name}`);
                       }
@@ -2153,13 +2217,13 @@ export default function AdminDashboard() {
                       onClick={() => {
                         const groupKey = group.key;
                         const isEnabled = !rolePermissions.permission_groups?.[groupKey];
-                        
+
                         setRolePermissions(prev => {
                           const newPermissionGroups = {
                             ...prev.permission_groups,
                             [groupKey]: isEnabled
                           };
-                          
+
                           // Auto-enable/disable all permissions in this group
                           const newPermissions = { ...prev.permissions };
                           if (GROUP_PERMISSIONS[groupKey]) {
@@ -2167,14 +2231,14 @@ export default function AdminDashboard() {
                               newPermissions[perm] = isEnabled;
                             });
                           }
-                          
+
                           return {
                             ...prev,
                             permission_groups: newPermissionGroups,
                             permissions: newPermissions
                           };
                         });
-                        
+
                         console.log(`${isEnabled ? '✅' : '❌'} ${group.label}: ${isEnabled ? 'Enabled' : 'Disabled'} ${GROUP_PERMISSIONS[groupKey]?.length || 0} permissions`);
                       }}
                       style={{

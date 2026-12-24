@@ -228,6 +228,22 @@ service cloud.firestore {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Phase 5: SOC POLICIES (read-only from client; Admin SDK writes only)
+    // ─────────────────────────────────────────────────────────────────────────
+    match /config/{configId} {
+      allow read: if isAuthenticated() && (isManager() || isAdmin());
+      allow write: if false; // Admin SDK only
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Phase 3: ANALYTICS SNAPSHOTS (pre-computed by Cloud Functions)
+    // ─────────────────────────────────────────────────────────────────────────
+    match /analyticsSnapshots/{snapshotId} {
+      allow read: if isAuthenticated() && (isManager() || isAdmin());
+      allow write: if false; // Cloud Functions only
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // FALLBACK: deny all unmatched collections
     // FIX VULN-19: Changed from broad admin-allow fallback to explicit deny.
     // Any new collection MUST get an explicit rule added above.

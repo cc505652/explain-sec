@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 import { signInWithEmailAndPassword, createUserWithEmailAndPassword, updateProfile } from "firebase/auth";
 import { auth, db } from "./firebase"; // Importing auth from your firebase file
 import { doc, setDoc, serverTimestamp, getDoc } from "firebase/firestore";
+import { normalizeRole } from './utils/normalizeRole';
 
 const Login = ({ onLoginSuccess }) => {
   const [email, setEmail] = useState('');
@@ -16,19 +17,21 @@ const Login = ({ onLoginSuccess }) => {
     try {
       setCreatingUser(true);
       const userCredential = await createUserWithEmailAndPassword(auth, testEmail, testPassword);
-      
+
       await updateProfile(userCredential.user, {
         displayName: testDisplayName
       });
 
+      // Normalize role before saving
+      const normalizedRole = normalizeRole(testRole);
       await setDoc(doc(db, "users", userCredential.user.uid), {
-        role: testRole,
+        role: normalizedRole,
         createdAt: serverTimestamp(),
         email: testEmail,
         displayName: testDisplayName
       });
 
-      console.log(`✅ ${testRole} user created: ${testEmail}`);
+      console.log(`✅ ${normalizedRole} user created: ${testEmail}`);
       return userCredential.user;
     } catch (error) {
       console.error("Error creating test user:", error);
@@ -41,10 +44,10 @@ const Login = ({ onLoginSuccess }) => {
   const quickLogin = async (role) => {
     setError('');
     setLoading(true);
-    
+
     try {
       let testEmail, testPassword;
-      
+
       if (role === 'admin') {
         testEmail = 'admin@test.com';
         testPassword = 'test1234';
@@ -60,13 +63,13 @@ const Login = ({ onLoginSuccess }) => {
       try {
         const userCredential = await signInWithEmailAndPassword(auth, testEmail, testPassword);
         console.log("Logged in as:", userCredential.user.email);
-        
+
         // Check if user document exists and has correct role
         const userDoc = await getDoc(doc(db, "users", userCredential.user.uid));
         if (!userDoc.exists()) {
           console.log("User document missing, creating with role:", role);
           await setDoc(doc(db, "users", userCredential.user.uid), {
-            role: role,
+            role: normalizeRole(role),
             createdAt: serverTimestamp(),
             email: testEmail,
             displayName: role === 'analyst' ? 'SOC Analyst' : role === 'admin' ? 'SOC Manager' : 'Test Student'
@@ -74,14 +77,14 @@ const Login = ({ onLoginSuccess }) => {
         } else {
           // User exists - check if role needs updating but don't overwrite other fields
           const existingData = userDoc.data();
-          if (existingData.role !== role) {
+          if (existingData.role !== normalizeRole(role)) {
             console.log("User role mismatch, updating role only...");
             await setDoc(doc(db, "users", userCredential.user.uid), {
-              role: role
+              role: normalizeRole(role)
             }, { merge: true });
           }
         }
-        
+
         setEmail('');
         setPassword('');
         if (onLoginSuccess) {
@@ -92,14 +95,14 @@ const Login = ({ onLoginSuccess }) => {
         return;
       } catch (loginError) {
         console.log("Login failed:", loginError.code);
-        
+
         // If user doesn't exist, create it
         if (loginError.code === 'auth/user-not-found') {
           console.log(`User ${testEmail} not found, creating...`);
           const testDisplayName = role === 'analyst' ? 'SOC Analyst' : role === 'admin' ? 'SOC Manager' : 'Test Student';
-          
+
           const newUser = await createTestUser(testEmail, testPassword, role, testDisplayName);
-          
+
           if (onLoginSuccess) {
             onLoginSuccess(newUser);
           } else {
@@ -107,38 +110,38 @@ const Login = ({ onLoginSuccess }) => {
           }
           return;
         }
-        
+
         // If user exists but wrong password, show error
         if (loginError.code === 'auth/wrong-password' || loginError.code === 'auth/invalid-credential') {
           setError(`Login failed for ${testEmail}. The account may exist with a different password. Please try manual login or contact admin.`);
           return;
         }
-        
+
         // If email already exists during user creation, just try to login again
         if (loginError.code === 'auth/email-already-in-use') {
           console.log("User already exists, trying login again...");
           try {
             const userCredential = await signInWithEmailAndPassword(auth, testEmail, testPassword);
             console.log("Second login attempt successful:", userCredential.user.email);
-            
+
             // Ensure user document has correct role - only update role if needed
             const userDoc = await getDoc(doc(db, "users", userCredential.user.uid));
             if (!userDoc.exists()) {
               await setDoc(doc(db, "users", userCredential.user.uid), {
-                role: role,
+                role: normalizeRole(role),
                 createdAt: serverTimestamp(),
                 email: testEmail,
                 displayName: role === 'analyst' ? 'SOC Analyst' : role === 'admin' ? 'SOC Manager' : 'Test Student'
               });
             } else {
               const existingData = userDoc.data();
-              if (existingData.role !== role) {
+              if (existingData.role !== normalizeRole(role)) {
                 await setDoc(doc(db, "users", userCredential.user.uid), {
-                  role: role
+                  role: normalizeRole(role)
                 }, { merge: true });
               }
             }
-            
+
             setEmail('');
             setPassword('');
             if (onLoginSuccess) {
@@ -153,7 +156,7 @@ const Login = ({ onLoginSuccess }) => {
             return;
           }
         }
-        
+
         throw loginError;
       }
     } catch (err) {
@@ -168,17 +171,17 @@ const Login = ({ onLoginSuccess }) => {
   const resetAdminUser = async () => {
     setError('');
     setCreatingUser(true);
-    
+
     try {
       const testEmail = 'admin@test.com';
       const testPassword = 'test1234';
-      
+
       // Try to delete existing user (not possible with client SDK, so we'll just create with correct role)
       console.log("Attempting to create/reset admin user...");
-      
+
       try {
         const userCredential = await createUserWithEmailAndPassword(auth, testEmail, testPassword);
-        
+
         await updateProfile(userCredential.user, {
           displayName: 'SOC Manager'
         });
@@ -191,45 +194,45 @@ const Login = ({ onLoginSuccess }) => {
         });
 
         console.log("✅ Admin user created successfully");
-        
+
         // Auto-login after creation
         if (onLoginSuccess) {
           onLoginSuccess(userCredential.user);
         } else {
           window.location.reload();
         }
-        
+
       } catch (createError) {
         if (createError.code === 'auth/email-already-in-use') {
           // User exists, try to login and update role only if needed
           try {
             const userCredential = await signInWithEmailAndPassword(auth, testEmail, testPassword);
             console.log("Admin login successful, checking role...");
-            
+
             const userDoc = await getDoc(doc(db, "users", userCredential.user.uid));
             if (!userDoc.exists()) {
               await setDoc(doc(db, "users", userCredential.user.uid), {
-                role: 'admin',
+                role: normalizeRole('admin'),
                 createdAt: serverTimestamp(),
                 email: testEmail,
                 displayName: 'SOC Manager'
               });
             } else {
               const existingData = userDoc.data();
-              if (existingData.role !== 'admin') {
+              if (existingData.role !== normalizeRole('admin')) {
                 await setDoc(doc(db, "users", userCredential.user.uid), {
-                  role: 'admin',
+                  role: normalizeRole('admin'),
                   displayName: 'SOC Manager'
                 }, { merge: true });
               }
             }
-            
+
             if (onLoginSuccess) {
               onLoginSuccess(userCredential.user);
             } else {
               window.location.reload();
             }
-            
+
           } catch (loginError) {
             console.error("Admin login failed:", loginError);
             setError("Admin user exists but password is different. Please use manual login or contact admin.");
@@ -238,7 +241,7 @@ const Login = ({ onLoginSuccess }) => {
           throw createError;
         }
       }
-      
+
     } catch (error) {
       console.error("Reset admin user failed:", error);
       setError("Failed to reset admin user.");
@@ -256,7 +259,7 @@ const Login = ({ onLoginSuccess }) => {
       // 1. Attempt to sign in with Firebase
       const userCredential = await signInWithEmailAndPassword(auth, email, password);
       console.log("Logged in as:", userCredential.user.email);
-      
+
       // 2. Clear inputs
       setEmail('');
       setPassword('');
@@ -267,7 +270,7 @@ const Login = ({ onLoginSuccess }) => {
         onLoginSuccess(userCredential.user);
       } else {
         // Fallback if no prop is passed (common in simple apps)
-        window.location.reload(); 
+        window.location.reload();
       }
 
     } catch (err) {
@@ -280,23 +283,23 @@ const Login = ({ onLoginSuccess }) => {
   };
 
   return (
-    <div style={{ 
-      minHeight: '100vh', 
-      display: 'flex', 
-      alignItems: 'center', 
+    <div style={{
+      minHeight: '100vh',
+      display: 'flex',
+      alignItems: 'center',
       justifyContent: 'center',
-      padding: '1rem' 
+      padding: '1rem'
     }}>
-      
+
       {/* The Glass Card */}
       <div className="glass-panel" style={{ width: '100%', maxWidth: '420px', padding: '2.5rem' }}>
-        
+
         {/* Header / Logo */}
         <div style={{ textAlign: 'center', marginBottom: '2rem' }}>
-          <div style={{ 
-            width: '60px', height: '60px', 
-            background: 'var(--primary)', 
-            borderRadius: '16px', 
+          <div style={{
+            width: '60px', height: '60px',
+            background: 'var(--primary)',
+            borderRadius: '16px',
             margin: '0 auto 1rem',
             display: 'flex', alignItems: 'center', justifyContent: 'center',
             boxShadow: '0 0 20px var(--primary-glow)'
@@ -309,12 +312,12 @@ const Login = ({ onLoginSuccess }) => {
 
         {/* Error Message Alert */}
         {error && (
-          <div style={{ 
-            background: 'rgba(239, 68, 68, 0.2)', 
-            border: '1px solid var(--danger)', 
-            color: '#fca5a5', 
-            padding: '10px', 
-            borderRadius: '8px', 
+          <div style={{
+            background: 'rgba(239, 68, 68, 0.2)',
+            border: '1px solid var(--danger)',
+            color: '#fca5a5',
+            padding: '10px',
+            borderRadius: '8px',
             marginBottom: '1rem',
             fontSize: '0.9rem',
             textAlign: 'center'
@@ -328,9 +331,9 @@ const Login = ({ onLoginSuccess }) => {
         <form onSubmit={handleLogin}>
           <div style={{ marginBottom: '1.5rem' }}>
             <label>Email Address</label>
-            <input 
-              type="email" 
-              placeholder="admin@test.com" 
+            <input
+              type="email"
+              placeholder="admin@test.com"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               required
@@ -342,9 +345,9 @@ const Login = ({ onLoginSuccess }) => {
               <label style={{ marginBottom: 0 }}>Password</label>
               <a href="#" style={{ fontSize: '0.85rem', color: 'var(--primary)', textDecoration: 'none' }}>Forgot?</a>
             </div>
-            <input 
-              type="password" 
-              placeholder="••••••••" 
+            <input
+              type="password"
+              placeholder="••••••••"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
@@ -363,7 +366,7 @@ const Login = ({ onLoginSuccess }) => {
             Quick Login (Test Accounts)
           </p>
           <div style={{ display: 'grid', gap: '0.5rem' }}>
-            <button 
+            <button
               onClick={() => quickLogin('admin')}
               disabled={loading || creatingUser}
               style={{
@@ -383,8 +386,8 @@ const Login = ({ onLoginSuccess }) => {
               <span className="material-symbols-rounded" style={{ fontSize: '16px' }}>security</span>
               Login as Admin (admin@test.com)
             </button>
-            
-            <button 
+
+            <button
               onClick={() => quickLogin('analyst')}
               disabled={loading || creatingUser}
               style={{
@@ -404,8 +407,8 @@ const Login = ({ onLoginSuccess }) => {
               <span className="material-symbols-rounded" style={{ fontSize: '16px' }}>admin_panel_settings</span>
               Login as Analyst (analyst@test.com)
             </button>
-            
-            <button 
+
+            <button
               onClick={resetAdminUser}
               disabled={loading || creatingUser}
               style={{
@@ -425,8 +428,8 @@ const Login = ({ onLoginSuccess }) => {
               <span className="material-symbols-rounded" style={{ fontSize: '14px' }}>refresh</span>
               Reset Admin User
             </button>
-            
-            <button 
+
+            <button
               onClick={() => quickLogin('student')}
               disabled={loading || creatingUser}
               style={{
@@ -452,14 +455,14 @@ const Login = ({ onLoginSuccess }) => {
         {/* Footer */}
         <div style={{ textAlign: 'center', marginTop: '2rem' }}>
           <p style={{ fontSize: '0.8rem', color: '#475569', marginBottom: '0.5rem' }}>
-            <span className="material-symbols-rounded" style={{ fontSize: '12px', verticalAlign: 'middle' }}>lock</span> 
+            <span className="material-symbols-rounded" style={{ fontSize: '12px', verticalAlign: 'middle' }}>lock</span>
             &nbsp; SOC Secure Access • Authorized Security Personnel Only
           </p>
-          <div style={{ 
-            fontSize: '0.7rem', 
-            color: 'var(--text-muted)', 
-            padding: '0.5rem', 
-            background: 'rgba(255,255,255,0.05)', 
+          <div style={{
+            fontSize: '0.7rem',
+            color: 'var(--text-muted)',
+            padding: '0.5rem',
+            background: 'rgba(255,255,255,0.05)',
             borderRadius: '6px',
             marginTop: '0.5rem'
           }}>

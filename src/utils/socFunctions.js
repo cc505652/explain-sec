@@ -1,9 +1,9 @@
 /**
- * socFunctions.js — Client-side callable function wrappers
+ * socFunctions.js — Client-side HTTP function wrappers
  *
  * PURPOSE:
  *   All critical SOC actions that previously used updateDoc() directly now call
- *   Cloud Functions instead. This moves state validation, role verification, and
+ *   Cloud Functions via HTTP. This moves state validation, role verification, and
  *   audit logging to the server — the client is untrusted.
  *
  * USAGE:
@@ -11,37 +11,21 @@
  *   const result = await callEscalateIncident(incidentId);
  *
  * ERROR HANDLING:
- *   All functions throw FirebaseFunctionsError on failure.
- *   The error.code is a standard HttpsError code (e.g., "permission-denied").
+ *   All functions throw Error on failure with message from server.
  *   Wrap calls in try/catch and show the error.message to the user.
  */
 
-import { getFunctions, httpsCallable } from "firebase/functions";
+import { getAuth } from "firebase/auth";
 import { app } from "../firebase"; // import the Firebase app instance
 
-// Get the Functions instance pointed at our region
-const functions = getFunctions(app, "asia-south1");
+// Get the Firebase auth instance
+const auth = getAuth(app);
+
+// Base URL for Cloud Functions in asia-south1 region
+const FUNCTIONS_BASE_URL = "https://asia-south1-explain-sec.cloudfunctions.net";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Generic safe caller with error normalisation
-// ─────────────────────────────────────────────────────────────────────────────
-async function callFn(name, data) {
-  const fn = httpsCallable(functions, name);
-  try {
-    const result = await fn(data);
-    return result.data;
-  } catch (err) {
-    // Rethrow with clean message for UI consumption
-    const message = err?.message || "Unknown server error";
-    const code = err?.code || "unknown";
-    const error = new Error(message);
-    error.code = code;
-    throw error;
-  }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CALLABLE WRAPPERS
+// HTTP CALL WRAPPERS
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -50,14 +34,54 @@ async function callFn(name, data) {
  * L2 users → submits escalation request to Manager queue
  */
 export async function callEscalateIncident(incidentId) {
-  return callFn("escalateIncident", { incidentId });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] escalateIncident", { incidentId });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/escalateIncident`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentId })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] escalateIncident", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] escalateIncident", data);
+  return data;
 }
 
 /**
  * SOC Manager approves an escalation request → assigns incident to IR Team
  */
 export async function callApproveEscalation(incidentId) {
-  return callFn("approveEscalation", { incidentId });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] approveEscalation", { incidentId });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/approveEscalation`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentId })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] approveEscalation", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] approveEscalation", data);
+  return data;
 }
 
 /**
@@ -65,7 +89,27 @@ export async function callApproveEscalation(incidentId) {
  * @param {string} reason  Optional reason string shown in audit trail
  */
 export async function callDenyEscalation(incidentId, reason = "") {
-  return callFn("denyEscalation", { incidentId, reason });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] denyEscalation", { incidentId, reason });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/denyEscalation`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentId, reason })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] denyEscalation", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] denyEscalation", data);
+  return data;
 }
 
 /**
@@ -74,14 +118,54 @@ export async function callDenyEscalation(incidentId, reason = "") {
  *                             terminate_session | quarantine_file
  */
 export async function callPerformContainment(incidentId, actionType) {
-  return callFn("performContainment", { incidentId, actionType });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] performContainment", { incidentId, actionType });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/performContainment`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentId, actionType })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] performContainment", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] performContainment", data);
+  return data;
 }
 
 /**
  * SOC Manager approves containment → resolves the incident
  */
 export async function callApproveContainment(incidentId) {
-  return callFn("approveContainment", { incidentId });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] approveContainment", { incidentId });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/approveContainment`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentId })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] approveContainment", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] approveContainment", data);
+  return data;
 }
 
 /**
@@ -89,14 +173,54 @@ export async function callApproveContainment(incidentId) {
  * @param {boolean} lock  true = lock, false = unlock
  */
 export async function callLockIncident(incidentId, lock) {
-  return callFn("lockIncident", { incidentId, lock });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] lockIncident", { incidentId, lock });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/lockIncident`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentId, lock })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] lockIncident", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] lockIncident", data);
+  return data;
 }
 
 /**
  * Admin updates a user's role (only Admin can call this successfully)
  */
 export async function callUpdateRole(targetUid, newRole, newTeam, newAnalystLevel) {
-  return callFn("updateRole", { targetUid, newRole, newTeam, newAnalystLevel });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] updateRole", { targetUid, newRole, newTeam, newAnalystLevel });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/updateRole`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ targetUid, newRole, newTeam, newAnalystLevel })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] updateRole", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] updateRole", data);
+  return data;
 }
 
 /**
@@ -106,7 +230,27 @@ export async function callUpdateRole(targetUid, newRole, newTeam, newAnalystLeve
  * @param {string} note        Optional audit note
  */
 export async function callUpdateIncidentStatus(incidentId, nextStatus, note = "") {
-  return callFn("updateIncidentStatus", { incidentId, nextStatus, note });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] updateIncidentStatus", { incidentId, nextStatus, note });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/updateIncidentStatus`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentId, nextStatus, note })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] updateIncidentStatus", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] updateIncidentStatus", data);
+  return data;
 }
 
 /**
@@ -131,5 +275,90 @@ export async function callUpdateIncidentStatus(incidentId, nextStatus, note = ""
  *   callGovernanceAction(id, "REJECT_CONTAINMENT",   { reason: "Containment incomplete" })
  */
 export async function callGovernanceAction(incidentId, actionType, payload = {}) {
-  return callFn("governanceActions", { incidentId, actionType, payload });
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] governanceActions", { incidentId, actionType, payload });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/governanceActions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentId, actionType, payload })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] governanceActions", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] governanceActions", data);
+  return data;
+}
+
+// ── Phase 2: Incident Intelligence Wrappers ──────────────────────────────────
+
+/**
+ * Update tags on an incident.
+ * @param {string} incidentId
+ * @param {string[]} tags - array of tag strings
+ */
+export async function callUpdateTags(incidentId, tags) {
+  return callGovernanceAction(incidentId, "UPDATE_TAGS", { tags });
+}
+
+/**
+ * Add evidence to an incident.
+ * @param {string} incidentId
+ * @param {Object} evidence - { type: "file"|"link"|"note"|"screenshot", content?, url?, description? }
+ */
+export async function callAddEvidence(incidentId, evidence) {
+  return callGovernanceAction(incidentId, "ADD_EVIDENCE", { evidence });
+}
+
+/**
+ * Update risk assessment on an incident.
+ * @param {string} incidentId
+ * @param {Object} params - { riskScore?, confidenceScore?, attackStage?, ownerUid? }
+ */
+export async function callUpdateRiskScore(incidentId, { riskScore, confidenceScore, attackStage, ownerUid } = {}) {
+  return callGovernanceAction(incidentId, "UPDATE_RISK_SCORE", {
+    riskScore, confidenceScore, attackStage, ownerUid,
+  });
+}
+
+// ── Phase 4: Bulk Operations ─────────────────────────────────────────────────
+
+/**
+ * Execute a governance action across multiple incidents.
+ * Max 20 incidents per call. Returns { results, summary }.
+ *
+ * @param {string[]} incidentIds - array of incident IDs (max 20)
+ * @param {string} actionType - LOCK | UNLOCK | UPDATE_TAGS | ASSIGN | ESCALATE | UPDATE_RISK_SCORE
+ * @param {Object} payload - action-specific data
+ */
+export async function callBulkGovernanceAction(incidentIds, actionType, payload = {}) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+  
+  const token = await user.getIdToken();
+  console.log("[HTTP Request] bulkGovernanceAction", { incidentIds, actionType, payload });
+  
+  const res = await fetch(`${FUNCTIONS_BASE_URL}/bulkGovernanceAction`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+    body: JSON.stringify({ incidentIds, actionType, payload })
+  });
+
+  if (!res.ok) {
+    const err = await res.json();
+    console.error("[HTTP Error] bulkGovernanceAction", err);
+    throw new Error(err.error || "Request failed");
+  }
+
+  const data = await res.json();
+  console.log("[HTTP Response] bulkGovernanceAction", data);
+  return data;
 }

@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { classifyThreatWithGemini } from "./utils/geminiClassifier";
 import {
   addDoc,
   collection,
@@ -19,7 +18,7 @@ export default function SubmitIssue() {
   const [category, setCategory] = useState("");
   const [urgency, setUrgency] = useState("");
 
-  // AI suggestions
+  // AI suggestions (rule-based only)
   const [aiCategory, setAiCategory] = useState("analyzing...");
   const [aiUrgency, setAiUrgency] = useState("analyzing...");
   const [aiReason, setAiReason] = useState("");
@@ -28,7 +27,7 @@ export default function SubmitIssue() {
   const [imageFile, setImageFile] = useState(null);
   const [submitting, setSubmitting] = useState(false);
 
-  /* 🧠 LIVE SMART DETECTION (Fixed with Debounce) */
+  /* 🧠 LIVE SMART DETECTION (Rule-based only) */
   useEffect(() => {
     // 1. Define the AI Logic
     const runAI = async () => {
@@ -42,18 +41,11 @@ export default function SubmitIssue() {
       setAiCategory("analyzing...");
       setAiUrgency("analyzing...");
 
-      const ai = await classifyThreatWithGemini(title, description);
-
-      if (ai) {
-        setAiCategory(ai.category);
-        setAiUrgency(ai.urgency);
-        setAiSource("gemini");
-      } else {
-        const rule = autoClassify(title, description);
-        setAiCategory(rule.category);
-        setAiUrgency(rule.urgency);
-        setAiSource("rules");
-      }
+      // Use rule-based classification only
+      const rule = autoClassify(title, description);
+      setAiCategory(rule.category);
+      setAiUrgency(rule.urgency);
+      setAiSource("rules");
     };
 
     // 2. Set a timer to wait 1 second after typing stops
@@ -127,7 +119,7 @@ export default function SubmitIssue() {
         updatedAt: serverTimestamp(),
 
         autoReason: aiReason,
-        aiEngine: aiSource, // 🔥 shows if Gemini or rules were used
+        aiEngine: aiSource, // 🔥 shows if rules were used
         isDeleted: false
       });
 
@@ -197,8 +189,7 @@ export default function SubmitIssue() {
         </div>
 
         <div style={{ fontSize: 12, opacity: 0.75 }}>
-          Source: {aiSource === "gemini" ? "🧠 Gemini AI Model" :
-                   aiSource === "rules" ? "📘 Rule-based Engine" :
+          Source: {aiSource === "rules" ? "📘 Rule-based Engine" :
                    "Analyzing..."}
         </div>
 

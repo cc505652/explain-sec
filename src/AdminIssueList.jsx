@@ -9,8 +9,7 @@ import {
   Timestamp
 } from "firebase/firestore";
 import { useEffect, useMemo, useState } from "react";
-import { app, auth, db } from "./firebase";
-import { getFunctions, httpsCallable } from "firebase/functions";
+import { auth, db } from "./firebase";
 
 /* ---------- SLA HELPERS ---------- */
 
@@ -245,6 +244,9 @@ export default function AdminIssueList() {
       const unsubSnap = onSnapshot(q, (snap) => {
         const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
         setIssues(data);
+        console.log("REALTIME UPDATE: AdminIssueList updated", data.length);
+      }, (error) => {
+        console.error("Firestore listener error (AdminIssueList):", error);
       });
 
       return () => unsubSnap();
@@ -492,22 +494,14 @@ ${Object.entries(stats.byCategory).length
 ${Object.entries(stats.byUrgency).length
   ? Object.entries(stats.byUrgency).map(([k, v]) => `- ${k}: ${v}`).join("\n")
   : "—"}
+
+--- 
+
+Note: AI narration has been disabled. This report uses accurate statistics only.
 `.trim();
 
-      const functions = getFunctions(app, "asia-south1");
-      const fn = httpsCallable(functions, "generateAiOpsNarration");
-
-      let aiNarration = "";
-      try {
-        const res = await fn({ stats });
-        aiNarration = res.data?.narration || "";
-      } catch (err) {
-        console.error("AI narration failed:", err);
-        aiNarration = "AI temporarily unavailable. Showing accurate report only.";
-      }
-
-      const finalSummary = accurateSummary + `\n\n---\n\n🤖 AI Recommendations:\n${aiNarration}`;
-      setAiSummary(finalSummary);
+      // AI narration removed - using static summary only
+      setAiSummary(accurateSummary);
     } catch (e) {
       console.error(e);
       alert("Failed to generate weekly summary");
@@ -598,7 +592,7 @@ ${Object.entries(stats.byUrgency).length
           <button onClick={generateWeeklySummary} disabled={aiLoading}>
             {aiLoading ? "Generating..." : "Generate Weekly Summary"}
           </button>
-          <span style={{ fontSize: 12, opacity: 0.7 }}>Accurate stats + Gemini narration</span>
+          <span style={{ fontSize: 12, opacity: 0.7 }}>Accurate stats (AI narration disabled)</span>
         </div>
 
         {aiSummary && (

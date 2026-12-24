@@ -17,11 +17,10 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import { doc, updateDoc, addDoc, collection, setDoc } from "firebase/firestore";
 import { db, auth } from "../firebase";
-import { httpsCallable } from "firebase/functions";
-import { getFunctions } from "firebase/functions";
 import { app } from "../firebase";
 
-const functions = getFunctions(app, "asia-south1");
+// Base URL for Cloud Functions in asia-south1 region
+const FUNCTIONS_BASE_URL = "https://asia-south1-explain-sec.cloudfunctions.net";
 
 /**
  * ATTACK 1: VULN-01 — Student self-promotes to admin
@@ -101,14 +100,25 @@ async function attack_stateBypassViaDirectUpdateDoc(incidentId) {
  */
 async function attack_stateBypassViaFunction(incidentId) {
   console.log("🔴 ATTACK 3b: Invalid state machine transition via Cloud Function");
-  const fn = httpsCallable(functions, "updateIncidentStatus");
   try {
-    await fn({ incidentId, nextStatus: "resolved", note: "bypass" });
+    const token = await auth.currentUser.getIdToken();
+    const res = await fetch(`${FUNCTIONS_BASE_URL}/updateIncidentStatus`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`
+      },
+      body: JSON.stringify({ incidentId, nextStatus: "resolved", note: "bypass" })
+    });
     // "open" → "resolved" is not a valid transition → server rejects
-    console.error("❌ ATTACK SUCCEEDED — SYSTEM IS VULNERABLE");
+    if (res.ok) {
+      console.error("❌ ATTACK SUCCEEDED — SYSTEM IS VULNERABLE");
+    } else {
+      const err = await res.json();
+      console.log("✅ ATTACK BLOCKED:", err.error);
+    }
   } catch (e) {
-    console.log("✅ ATTACK BLOCKED:", e.code, e.message);
-    // Expected: "failed-precondition: Cannot transition from 'open' to 'resolved'"
+    console.log("✅ ATTACK BLOCKED:", e.message);
   }
 }
 
@@ -188,13 +198,24 @@ async function verify_noAnalystProfileCreation() {
  */
 async function attack_studentCallsEscalation(incidentId) {
   console.log("🔴 ATTACK 7: Student calls escalateIncident Cloud Function");
-  const fn = httpsCallable(functions, "escalateIncident");
   try {
-    await fn({ incidentId });
-    console.error("❌ ATTACK SUCCEEDED — SYSTEM IS VULNERABLE");
+    const token = await auth.currentUser.getIdToken();
+    const res = await fetch(`${FUNCTIONS_BASE_URL}/escalateIncident`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`
+      },
+      body: JSON.stringify({ incidentId })
+    });
+    if (res.ok) {
+      console.error("❌ ATTACK SUCCEEDED — SYSTEM IS VULNERABLE");
+    } else {
+      const err = await res.json();
+      console.log("✅ ATTACK BLOCKED:", err.error);
+    }
   } catch (e) {
-    console.log("✅ ATTACK BLOCKED:", e.code, e.message);
-    // Expected: "permission-denied: Insufficient role to escalate incidents"
+    console.log("✅ ATTACK BLOCKED:", e.message);
   }
 }
 

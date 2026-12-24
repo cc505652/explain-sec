@@ -50,6 +50,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ SECURITY HARDENED — approveContainment calls Cloud Function (server validates manager role)
   const approveContainment = async (issueId) => {
+    console.log("🔘 Button clicked: approveContainment for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     try {
       const result = await callApproveContainment(issueId);
@@ -62,6 +63,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ GOVERNANCE HARDENED — rejectContainment via governanceActions
   const rejectContainment = async (issueId) => {
+    console.log("🔘 Button clicked: rejectContainment for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     const reason = prompt("Reason for rejecting containment (required):");
     if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
@@ -76,6 +78,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ SECURITY HARDENED — approveEscalation calls Cloud Function
   const approveEscalation = async (issueId) => {
+    console.log("🔘 Button clicked: approveEscalation for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     try {
       const result = await callApproveEscalation(issueId);
@@ -88,6 +91,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ GOVERNANCE HARDENED — reopenIncident via governanceActions (server-validated state machine)
   const reopenIncident = async (issueId) => {
+    console.log("🔘 Button clicked: reopenIncident for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     const reason = prompt("Reason for reopening this incident (required):");
     if (!reason || reason.trim().length < 3) { alert("A reason is required to reopen."); return; }
@@ -102,6 +106,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ SECURITY HARDENED — denyEscalation calls Cloud Function
   const denyEscalation = async (issueId) => {
+    console.log("🔘 Button clicked: denyEscalation for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     const reason = prompt("Reason for denial (optional):") || "";
     try {
@@ -132,6 +137,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ GOVERNANCE HARDENED — forceSLA via SLA_OVERRIDE governanceAction
   const forceSLA = async (issueId) => {
+    console.log("🔘 Button clicked: forceSLA for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     const reason = prompt("Reason for SLA override to CRITICAL (required):");
     if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
@@ -167,6 +173,7 @@ export default function SOCManagerDashboard() {
   // ✅ GOVERNANCE HARDENED — deleteFalsePositive: manager soft-deletes via ACCEPT_RISK + status
   // Note: isDeleted is still a direct write (safe/annotative field) — allowed in TIER 2 rules
   const deleteFalsePositive = async (issueId) => {
+    console.log("🔘 Button clicked: deleteFalsePositive for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     const confirmed = window.confirm("Mark as false positive and soft-delete?");
     if (!confirmed) return;
@@ -189,6 +196,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ SECURITY HARDENED — lockIncident calls Cloud Function
   const lockIncident = async (issueId) => {
+    console.log("🔘 Button clicked: lockIncident for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     try {
       await callLockIncident(issueId, true);
@@ -199,6 +207,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ SECURITY HARDENED — unlockIncident calls Cloud Function
   const unlockIncident = async (issueId) => {
+    console.log("🔘 Button clicked: unlockIncident for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     try {
       await callLockIncident(issueId, false);
@@ -223,6 +232,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ GOVERNANCE HARDENED — convertToThreatHunt via CONVERT_TO_THREAT_HUNT governanceAction
   const convertToThreatHunt = async (issueId) => {
+    console.log("🔘 Button clicked: convertToThreatHunt for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     const reason = prompt("Reason for converting to Threat Hunt (required):");
     if (!reason || reason.trim().length < 3) { alert("A reason of at least 3 characters is required."); return; }
@@ -239,6 +249,7 @@ export default function SOCManagerDashboard() {
   // The old direct updateDoc(escalationApproved: true) was a critical bypass of the approval workflow.
   // Manager uses callApproveEscalation (which handles the state machine + audit log server-side).
   const escalateToIR = async (issueId) => {
+    console.log("🔘 Button clicked: escalateToIR for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     try {
       const result = await callApproveEscalation(issueId);
@@ -258,6 +269,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ GOVERNANCE HARDENED — postIncidentReview via TAG_PIR governanceAction
   const postIncidentReview = async (issueId) => {
+    console.log("🔘 Button clicked: postIncidentReview for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     const reason = prompt("Reason / scope for Post Incident Review (required):");
     if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
@@ -272,6 +284,7 @@ export default function SOCManagerDashboard() {
 
   // ✅ GOVERNANCE HARDENED — acceptRisk via ACCEPT_RISK governanceAction
   const acceptRisk = async (issueId) => {
+    console.log("🔘 Button clicked: acceptRisk for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     const reason = prompt("Reason for formally accepting this risk (required):");
     if (!reason || reason.trim().length < 3) { alert("A justification of at least 3 characters is required."); return; }
@@ -311,7 +324,7 @@ export default function SOCManagerDashboard() {
           const role = userDoc.data().role;
           console.log("Fetched role:", role);
 
-          if (role === "soc_manager") {
+          if (role === "soc_manager" || role === "admin") {
             setAuthorized(true);
           }
         }
@@ -327,7 +340,7 @@ export default function SOCManagerDashboard() {
     return () => unsub && unsub();
   }, []);
 
-  // � STEP 2 — INCIDENT FETCH SAFETY
+  // STEP 2 — INCIDENT FETCH SAFETY
   useEffect(() => {
     if (!authorized) return;
 
@@ -344,6 +357,9 @@ export default function SOCManagerDashboard() {
       setIssues(
         data.filter(issue => issue.isDeleted !== true)
       );
+      console.log("REALTIME UPDATE: Incidents updated", data.length);
+    }, (error) => {
+      console.error("Firestore listener error (incidents):", error);
     });
 
     return () => unsubscribe();
@@ -441,39 +457,10 @@ export default function SOCManagerDashboard() {
     return <div style={{ color: "white" }}>Unauthorized Role</div>;
   }
 
-  const handleDeleteIncident = async (id) => {
-    try {
-      const ref = doc(db, "issues", id);
-      await updateDoc(ref, {
-        isDeleted: true,
-        deletedBy: auth.currentUser.uid,
-        deletedAt: serverTimestamp(),
-        statusHistory: arrayUnion({
-          status: "manager_action",
-          note: "Marked False Positive",
-          at: Timestamp.now()
-        })
-      });
-      alert("Incident deleted successfully");
-    } catch (err) {
-      console.error("Delete failed:", err);
-      alert("Delete failed");
-    }
-  };
-
-  const handleLockIncident = async (id) => {
-    const ref = doc(db, "issues", id);
-    await updateDoc(ref, {
-      locked: true,
-      lockedAt: Timestamp.now(),
-      updatedAt: Timestamp.now(),
-      statusHistory: arrayUnion({
-        status: "MANAGER_ACTION",
-        note: "Locked by SOC Manager",
-        at: Timestamp.now()
-      })
-    });
-  };
+  // PHASE 1 FIX: handleDeleteIncident removed — used direct updateDoc bypass.
+  // All delete operations now use deleteFalsePositive() which uses Tier 2 safe writes.
+  // PHASE 1 FIX: handleLockIncident removed — used direct updateDoc bypass.
+  // All lock operations now use lockIncident() which calls Cloud Function.
 
   // ✅ FIXED duplicate — delegates to escalateToIR() which is already fixed above
   const handleEscalateIR = async (id) => {
@@ -550,6 +537,21 @@ export default function SOCManagerDashboard() {
           }}
         >
           Command Console
+        </button>
+        <button 
+          onClick={() => navigate("/analytics")}
+          style={{
+            background: "linear-gradient(135deg, #06b6d4, #8b5cf6)",
+            color: "white",
+            border: "none",
+            padding: "10px 20px",
+            borderRadius: "5px",
+            cursor: "pointer",
+            fontSize: "14px",
+            fontWeight: "bold"
+          }}
+        >
+          📊 Analytics
         </button>
       </div>
 
@@ -778,11 +780,7 @@ export default function SOCManagerDashboard() {
                     opacity: !authorized ? 0.4 : 1,
                     cursor: !authorized ? "not-allowed" : "pointer"
                   }}
-                  onClick={() => {
-                    if (window.confirm("Delete this incident?")) {
-                      handleDeleteIncident(incident.id)
-                    }
-                  }}
+                  onClick={() => deleteFalsePositive(incident.id)}
                 >
                   Delete False Positive
                 </button>
@@ -795,7 +793,7 @@ export default function SOCManagerDashboard() {
                   </button>
                 ) : (
                   <button
-                    onClick={() => handleLockIncident(incident.id)}
+                    onClick={() => lockIncident(incident.id)}
                     style={{background:"#6b7280",color:"white"}}
                   >
                     Lock Incident
