@@ -776,7 +776,7 @@ export default function AdminDashboard() {
       try {
         // Note: Firebase client SDK has limitations for deleting other users
         // The following attempts to use REST API but may fail due to permissions
-        const apiKey = "AIzaSyCHLXM2zOkE7EHqbvNlUaG6s81nv7Q3eQM";
+        const apiKey = "";
 
         const currentUser = auth.currentUser;
         if (currentUser) {
