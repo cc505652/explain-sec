@@ -4,7 +4,7 @@ import { getFirestore } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 
 const firebaseConfig = {
-  apiKey: "AIzaSyAs-daZxmVmTxqf0qBOdLH0-YGogbl0_Qk",
+  apiKey: "",
   authDomain: "explain-sec.firebaseapp.com",
   databaseURL: "https://explain-sec-default-rtdb.asia-southeast1.firebasedatabase.app",
   projectId: "explain-sec",
