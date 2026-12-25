@@ -100,6 +100,8 @@ export default function SubmitIssue() {
 
         assignedTo: autoAssignedTo,
         status: "assigned",
+        visibleTo: ["soc_l1"],
+        escalatedTo: null,
         assignedAt: serverTimestamp(),
         assignedBy: "system",
 

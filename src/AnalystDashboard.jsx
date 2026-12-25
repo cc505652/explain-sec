@@ -17,6 +17,8 @@ import {
   deleteDoc
 } from "firebase/firestore";
 import { auth, db } from "./firebase";
+import { onAuthStateChanged } from "firebase/auth";
+import { normalizeRole, isVisibleToRole } from "./utils/roleNormalization";
 import { validateTransition } from "./utils/incidentStateGuard";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -121,7 +123,7 @@ function getSlaDisplay(issue) {
   if (
     issue.status === "resolved" ||
     issue.status === "contained" ||
-    issue.status === "containment_approved" ||
+    issue.status === "containment_executed" ||
     issue.status === "false_positive" ||
     issue.status === "escalation_approved"
   ) {
@@ -400,11 +402,12 @@ export default function AnalystDashboard() {
   const canReassign = analystLevel === "L2";
   const canThreatHunt = analystLevel === "TH";
   
-  // 🔹 3 — Create L1 Permission Boolean
-  const isL1 = analystTeam === "soc_l1";
-  const isL2 = analystTeam === "soc_l2";
-  // 🔹 STEP 1 — Add IR Role Boolean
-  const isIR = analystTeam === "incident_response";
+  // 🔹 3 — Create L1 Permission Boolean (using normalized roles)
+  const normalizedRole = normalizeRole(analystTeam);
+  const isL1 = normalizedRole === "soc_l1";
+  const isL2 = normalizedRole === "soc_l2";
+  // 🔹 STEP 1 — Add IR Role Boolean (using normalized roles)
+  const isIR = normalizedRole === "ir";
   
   // 🔹 STEP 2 — Add SOC L1 Actions
   const canStartTriage = isL1;
@@ -555,30 +558,45 @@ export default function AnalystDashboard() {
 
     // BUG FIX #2: IR query was using compound where (assignedTo + escalationApproved)
     // which requires a Firestore composite index that won't exist by default.
-    // Simplify to single where on assignedTo only; filter escalationApproved in JS.
-    const q =
-      analystTeam === "incident_response"
-        ? query(
-            collection(db, "issues"),
-            where("assignedTo", "==", "IR Team"),
-            where("isDeleted", "!=", true),
-            orderBy("isDeleted", "asc"),
-            orderBy("createdAt", "desc")
-          )
-        : query(
-            collection(db, "issues"),
-            where("isDeleted", "!=", true),
-            orderBy("isDeleted", "asc"),
-            orderBy("createdAt", "desc")
-          );
+    // Simplify to single where on escalatedTo only; filter escalationApproved in JS.
+    // Use normalized role for query selection
+    const normalizedRole = normalizeRole(analystTeam);
+    const q = query(
+      collection(db, "issues"),
+      where("isDeleted", "!=", true),
+      orderBy("isDeleted", "asc"),
+      orderBy("createdAt", "desc")
+    );
 
     const unsubSnap = onSnapshot(q, (snap) => {
       const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      // For IR: additionally filter by escalationApproved in memory (avoids index requirement)
-      const filtered = analystTeam === "incident_response"
-        ? data.filter(i => i.escalationApproved === true || i.status === "escalation_approved" || i.status === "ir_in_progress" || i.status === "containment_pending" || i.status === "contained")
-        : data;
-      console.log(` Loaded ${filtered.length} incidents for team: ${analystTeam}`);
+      
+      // Normalize role for query
+      const normalizedRole = normalizeRole(analystTeam);
+      console.log(`🔧 ROLE NORMALIZATION - Raw role: "${analystTeam}" → Normalized: "${normalizedRole}"`);
+      
+      // Use unified visibility function that checks visibleTo, assignedTo, and escalatedTo
+      const filtered = data.filter(i => isVisibleToRole(i, normalizedRole));
+      
+      console.log(`ROLE: ${normalizedRole}`);
+      console.log(`VISIBLE INCIDENTS:`, filtered);
+      console.log(` Loaded ${filtered.length} incidents for team: ${normalizedRole}`);
+      
+      // Debug logs for visibility breakdown
+      if (normalizedRole === "ir") {
+        console.log(`🔴 IR DEBUG - visibleTo includes "ir":`, data.filter(i => i.visibleTo?.includes("ir")).length);
+        console.log(`🔴 IR DEBUG - escalatedTo === "ir":`, data.filter(i => i.escalatedTo === "ir").length);
+        console.log(`🔴 IR DEBUG - assignedTo === "ir":`, data.filter(i => i.assignedTo === "ir").length);
+        console.log(`🔴 IR DEBUG - isVisibleToRole total:`, filtered.length);
+      }
+      if (normalizedRole === "soc_l2") {
+        console.log(`🟠 L2 DEBUG - visibleTo includes "soc_l2":`, data.filter(i => i.visibleTo?.includes("soc_l2")).length);
+        console.log(`🟠 L2 DEBUG - escalatedTo === "soc_l2":`, data.filter(i => i.escalatedTo === "soc_l2").length);
+        console.log(`🟠 L2 DEBUG - assignedTo === "soc_l2":`, data.filter(i => i.assignedTo === "soc_l2").length);
+        console.log(`🟠 L2 DEBUG - escalatedTo === "ir":`, data.filter(i => i.escalatedTo === "ir").length);
+        console.log(`🟠 L2 DEBUG - visibleTo includes "soc_manager":`, data.filter(i => i.visibleTo?.includes("soc_manager")).length);
+        console.log(`🟠 L2 DEBUG - isVisibleToRole total:`, filtered.length);
+      }
       setIssues(filtered);
     }, (error) => {
       console.error(" Error fetching incidents:", error);
@@ -591,10 +609,13 @@ export default function AnalystDashboard() {
         const fallbackData = fallbackSnap.docs
           .map((d) => ({ id: d.id, ...d.data() }))
           .filter(i => !i.isDeleted);
-        // Still apply IR filter
-        const filtered = analystTeam === "incident_response"
-          ? fallbackData.filter(i => i.assignedTo === "IR Team")
-          : fallbackData;
+        
+        // Normalize role for fallback query
+        const normalizedRole = normalizeRole(analystTeam);
+        console.log(`🔧 FALLBACK ROLE NORMALIZATION - Raw role: "${analystTeam}" → Normalized: "${normalizedRole}"`);
+        
+        // Use unified visibility function for fallback query
+        const filtered = fallbackData.filter(i => isVisibleToRole(i, normalizedRole));
         setIssues(filtered);
         console.log("🔄 Using fallback query (no compound index required)");
       });
@@ -734,22 +755,139 @@ export default function AnalystDashboard() {
     }
   };
 
-  // PHASE 1 FIX: requestContainment — replaced direct updateDoc with Cloud Function
-  // callEscalateIncident handles L2→IR escalation request via server-side state machine
+  // PHASE 1 FIX: requestContainment — escalate L2→SOC Manager for approval
   const requestContainment = async (issueId) => {
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+
     try {
-      const result = await callEscalateIncident(issueId);
-      setToast(result.message || "🚨 Escalation request submitted to SOC Manager for approval");
+      await updateDoc(issueRef, {
+        status: "containment_pending_approval",
+        escalatedTo: "soc_manager",
+        assignedTo: null,
+        visibleTo: ["soc_l2", "soc_manager"],
+        requestedBy: auth.currentUser?.uid,
+        requestedAt: serverTimestamp(),
+        containmentRequested: true,
+        containmentRequestedAt: serverTimestamp(),
+        approvalStatus: "pending",
+        updatedAt: serverTimestamp()
+      });
+      setToast("🛡️ Containment request submitted to SOC Manager for approval");
     } catch (err) {
-      const msg = err?.message || "Escalation request failed";
-      if (err?.code === "permission-denied") {
-        alert("🔒 " + msg);
-      } else if (err?.code === "failed-precondition") {
-        alert("⚠️ " + msg);
-      } else {
-        alert("❌ " + msg);
-      }
+      const msg = err?.message || "Containment request failed";
+      alert("❌ " + msg);
       console.error("requestContainment error:", err);
+    }
+  };
+
+  // 🔹 NEW: withdrawRequest — withdraw containment request and return to L2 investigation
+  const withdrawRequest = async (issueId) => {
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+
+    try {
+      await updateDoc(issueRef, {
+        status: "investigation_l2",
+        escalatedTo: "soc_l2",
+        visibleTo: ["soc_l2", "soc_manager"], // Keep soc_manager visibility for audit trail
+        containmentRequested: false,
+        approvalStatus: "withdrawn",
+        updatedAt: serverTimestamp()
+      });
+      console.log(`🟠 L2 WITHDRAW REQUEST:`, { issueId, status: "investigation_l2", visibleTo: ["soc_l2", "soc_manager"] });
+      setToast("↩️ Request withdrawn — returned to L2 investigation");
+    } catch (err) {
+      const msg = err?.message || "Withdraw failed";
+      alert("❌ " + msg);
+      console.error("withdrawRequest error:", err);
+    }
+  };
+
+  // 🔹 NEW: submitContainmentAction — IR submits containment action for manager review
+  const submitContainmentAction = async (issueId, action, details) => {
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+
+    // Role-based control - only IR can submit
+    if (analystTeam !== "incident_response") {
+      alert("❌ Unauthorized: Only IR team can submit containment actions");
+      return;
+    }
+
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+
+    try {
+      await updateDoc(issueRef, {
+        status: "containment_action_submitted",
+        irAction: {
+          type: action,
+          details: details,
+          performedBy: auth.currentUser?.uid,
+          timestamp: serverTimestamp()
+        },
+        managerDecision: null,
+        visibleTo: ["soc_l2", "soc_manager", "ir"], // Always preserve L2 visibility
+        updatedAt: serverTimestamp()
+      });
+      console.log(`🔴 IR ACTION SUBMITTED:`, { type: action, details, performedBy: auth.currentUser?.uid, visibleTo: ["soc_l2", "soc_manager", "ir"] });
+      setToast(`✅ Containment action submitted for manager review`);
+    } catch (err) {
+      const msg = err?.message || "Submission failed";
+      alert("❌ " + msg);
+      console.error("submitContainmentAction error:", err);
+    }
+  };
+
+  // 🔹 NEW: updateContainmentAction — IR updates containment action without submitting for review
+  const updateContainmentAction = async (issueId, action, details) => {
+    const issueRef = doc(db, "issues", issueId);
+    const issueSnap = await getDoc(issueRef);
+    const issue = issueSnap.data();
+
+    // Role-based control - only IR can update actions
+    if (analystTeam !== "incident_response") {
+      alert("❌ Unauthorized: Only IR team can update containment actions");
+      return;
+    }
+
+    if (issue.locked === true) {
+      alert("🔒 Governance Lock Active. Action restricted.");
+      return;
+    }
+
+    try {
+      await updateDoc(issueRef, {
+        irAction: {
+          type: action,
+          details: details,
+          performedBy: auth.currentUser?.uid,
+          timestamp: serverTimestamp()
+        },
+        updatedAt: serverTimestamp()
+      });
+      console.log(`🔴 IR ACTION UPDATED:`, { type: action, details, performedBy: auth.currentUser?.uid });
+      setToast(`✅ Containment action updated`);
+    } catch (err) {
+      const msg = err?.message || "Update failed";
+      alert("❌ " + msg);
+      console.error("updateContainmentAction error:", err);
     }
   };
 
@@ -782,15 +920,16 @@ export default function AnalystDashboard() {
   };
 
   // 1. Analyst Workload Panel
-  // BUG FIX #16: also match team string assignments (IR Team, soc_l2, etc.)
+  // BUG FIX #16: also match team string assignments (ir, soc_l2, etc.)
   const analystWorkload = useMemo(() => {
     void nowTick;
     const workload = {};
     // Include incidents assigned to current user's UID OR to their team string
     const teamStrings = {
-      "incident_response": "IR Team",
+      "incident_response": "ir",
       "soc_l2": "soc_l2",
       "soc_l1": "soc_l1",
+      "threat_hunter": "threat_hunter"
     };
     const userTeamString = teamStrings[analystTeam] || null;
     
@@ -1077,7 +1216,7 @@ export default function AnalystDashboard() {
       )}
 
       <h2 style={{ marginBottom: 10 }}>
-        {analystTeam === "soc_l1" ? "SOC L1 Alert Triage Console" : "SOC Analyst Console"}
+        {normalizedRole === "soc_l1" ? "SOC L1 Alert Triage Console" : "SOC Analyst Console"}
       </h2>
 
       {/* OVERVIEW STATS */}
@@ -1160,21 +1299,17 @@ export default function AnalystDashboard() {
         <h3>🔴 Live Incidents Monitor</h3>
         <div style={{ maxHeight: 400, overflowY: "auto", marginTop: 12 }}>
           {(() => {
-            // Filter incidents based on user role
-            const displayIncidents = analystTeam === "incident_response"
-              ? issues.filter(
-                  (incident) =>
-                    incident.assignedTo === "IR Team" &&
-                    incident.escalationApproved === true && // STEP 5 — IR Dashboard Restriction
-                    !incident.isDeleted
-                )
-              : analystTeam === "soc_l1"
-              ? issues.filter(incident => (incident.status === "open" || incident.status === "assigned" || incident.status === "in_review" || incident.status === "in_progress") && !incident.isDeleted)
-              : issues.filter(incident => !incident.isDeleted);
+            // Normalize role for display filter
+            const normalizedRole = normalizeRole(analystTeam);
+            
+            // Filter incidents based on user role using unified visibility function
+            const displayIncidents = issues.filter(incident => 
+              !incident.isDeleted && isVisibleToRole(incident, normalizedRole)
+            );
             
             console.log(" Display Filter Debug - analystTeam:", analystTeam);
             console.log(" Display Filter Debug - total issues:", issues.length);
-            console.log(" Display Filter Debug - IR assigned issues:", issues.filter(i => i.assignedTo === "IR Team").length);
+            console.log(" Display Filter Debug - IR assigned issues:", issues.filter(i => i.assignedTo === "ir").length);
             console.log(" Display Filter Debug - displayIncidents length:", displayIncidents.length);
             
             return displayIncidents.slice(0, 20).map(issue => {
@@ -1253,7 +1388,7 @@ export default function AnalystDashboard() {
                           fontWeight: "600",
                           marginLeft: "8px"
                         }}>
-                          ✅ Incident escalated to IR Team
+                          ✅ Incident escalated to ir
                         </span>
                       )}
                       {issue.assignedTo === "soc_l2" && (
@@ -1266,7 +1401,7 @@ export default function AnalystDashboard() {
                           fontWeight: "600",
                           marginLeft: "8px"
                         }}>
-                          ⚡ Escalated to SOC L2
+                          ⚡ Escalated to soc_l2
                         </span>
                       )}
                       {issue.triageStatus === "confirmed_threat" && (
@@ -1395,11 +1530,11 @@ export default function AnalystDashboard() {
                   )}
                   
                   {/* 🔹 2 — Add Containment Button in Incident Card */}
-                  {isL2 && issue.triageStatus === "confirmed_threat" && !issue.containmentRequested && !issue.escalationRequested && issue.status !== "escalation_pending" && (
+                  {isL2 && issue.escalatedTo === "soc_l2" && !issue.containmentRequested && (
                     <button
                       disabled={issue.locked === true}
                       onClick={() => requestContainment(issue.id)}
-                      style={{ 
+                      style={{
                         marginTop: 6,
                         background: "var(--warning)",
                         color: "#fff",
@@ -1414,96 +1549,263 @@ export default function AnalystDashboard() {
                       🛡️ Request IR Containment
                     </button>
                   )}
+
+                  {/* 🔹 Withdraw Request Button */}
+                  {isL2 && issue.escalatedTo !== "soc_l2" && issue.approvalStatus === "pending" && (
+                    <button
+                      disabled={issue.locked === true}
+                      onClick={() => withdrawRequest(issue.id)}
+                      style={{
+                        marginTop: 6,
+                        background: "rgba(239,68,68,0.2)",
+                        color: "#fff",
+                        border: "1px solid rgba(239,68,68,0.3)",
+                        padding: "4px 8px",
+                        borderRadius: 4,
+                        fontSize: 10,
+                        fontWeight: 600,
+                        cursor: "pointer"
+                      }}
+                    >
+                      ↩️ Withdraw Request
+                    </button>
+                  )}
+
+                  {/* 🔹 Approval Status Badge */}
+                  {issue.approvalStatus && (
+                    <div style={{ marginTop: 4, fontSize: 11, fontWeight: 600 }}>
+                      {issue.approvalStatus === "approved" && (
+                        <span style={{ background: "#22c55e", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
+                          ✅ Approved
+                        </span>
+                      )}
+                      {issue.approvalStatus === "rejected" && (
+                        <span style={{ background: "#ef4444", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
+                          ❌ Rejected
+                        </span>
+                      )}
+                      {issue.approvalStatus === "pending" && (
+                        <span style={{ background: "#f59e0b", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
+                          ⏳ Pending Approval
+                        </span>
+                      )}
+                    </div>
+                  )}
                   <div style={{ marginTop: 4, fontSize: 12, color: getSlaDisplay(issue).color }}>
                     {getSlaDisplay(issue).label}
                   </div>
                   
                   {/* 🔹 STEP 3 — Add IR Containment Panel in Incident Card */}
-                  {isIR && issue.assignedTo === "IR Team" && issue.escalationApproved === true && (
+                  {isIR && (
                     <div style={{ marginTop: 10, padding: 8, background: "rgba(0,0,0,0.05)", borderRadius: 4 }}>
                       <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>Containment Actions</b>
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                        <button 
-                          disabled={issue.locked === true}
-                          onClick={() => performContainment(issue.id, "isolate_host")}
-                          style={{ 
-                            background: "var(--danger)", 
-                            color: "#fff", 
-                            border: "none", 
-                            padding: "4px 8px", 
-                            borderRadius: 4, 
-                            fontSize: 10,
-                            opacity: issue.locked ? 0.5 : 1,
-                            cursor: issue.locked ? "not-allowed" : "pointer"
-                          }}
-                        >
-                          Isolate Host
-                        </button>
-                        <button 
-                          disabled={issue.locked === true}
-                          onClick={() => performContainment(issue.id, "disable_account")}
-                          style={{ 
-                            background: "var(--warning)", 
-                            color: "#fff", 
-                            border: "none", 
-                            padding: "4px 8px", 
-                            borderRadius: 4, 
-                            fontSize: 10,
-                            opacity: issue.locked ? 0.5 : 1,
-                            cursor: issue.locked ? "not-allowed" : "pointer"
-                          }}
-                        >
-                          Disable Account
-                        </button>
-                        <button 
-                          disabled={issue.locked === true}
-                          onClick={() => performContainment(issue.id, "block_ip")}
-                          style={{ 
-                            background: "var(--secondary)", 
-                            color: "#fff", 
-                            border: "none", 
-                            padding: "4px 8px", 
-                            borderRadius: 4, 
-                            fontSize: 10,
-                            opacity: issue.locked ? 0.5 : 1,
-                            cursor: issue.locked ? "not-allowed" : "pointer"
-                          }}
-                        >
-                          Block IP
-                        </button>
-                        <button 
-                          disabled={issue.locked === true}
-                          onClick={() => performContainment(issue.id, "patch_system")}
-                          style={{ 
-                            background: "var(--primary)", 
-                            color: "#fff", 
-                            border: "none", 
-                            padding: "4px 8px", 
-                            borderRadius: 4, 
-                            fontSize: 10,
-                            opacity: issue.locked ? 0.5 : 1,
-                            cursor: issue.locked ? "not-allowed" : "pointer"
-                          }}
-                        >
-                          Patch System
-                        </button>
-                        <button 
-                          disabled={issue.locked === true}
-                          onClick={() => performContainment(issue.id, "kill_process")}
-                          style={{ 
-                            background: "#455a64", 
-                            color: "#fff", 
-                            border: "none", 
-                            padding: "4px 8px", 
-                            borderRadius: 4, 
-                            fontSize: 10,
-                            opacity: issue.locked ? 0.5 : 1,
-                            cursor: issue.locked ? "not-allowed" : "pointer"
-                          }}
-                        >
-                          Kill Process
-                        </button>
-                      </div>
+
+                      {/* Show manager decision if rejected or review_again */}
+                      {(issue.status === "containment_rejected" || issue.status === "containment_review_again") && issue.managerDecision && (
+                        <div style={{ marginTop: 4, padding: 4, background: "rgba(239,68,68,0.1)", borderRadius: 4, fontSize: 11 }}>
+                          <div style={{ color: "#ef4444", fontWeight: "bold" }}>
+                            {issue.status === "containment_rejected" ? "❌ Action Rejected" : "⚠ Manager requested changes"}
+                          </div>
+                          <div style={{ color: "#aaa" }}>{issue.managerDecision.comment}</div>
+                        </div>
+                      )}
+
+                      {/* Show submit buttons when IR can submit action (in_progress or rejected only, not review_again) */}
+                      {(issue.status === "containment_in_progress" || issue.status === "containment_rejected") && (
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => submitContainmentAction(issue.id, "block_ip", "Block malicious IP address")}
+                            style={{
+                              background: "var(--danger)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Submit Block IP
+                          </button>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => submitContainmentAction(issue.id, "patch_system", "Patch vulnerable system")}
+                            style={{
+                              background: "var(--warning)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Submit Patch System
+                          </button>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => submitContainmentAction(issue.id, "isolate_host", "Isolate compromised host")}
+                            style={{
+                              background: "var(--secondary)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Submit Isolate Host
+                          </button>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => submitContainmentAction(issue.id, "disable_account", "Disable compromised account")}
+                            style={{
+                              background: "var(--primary)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Submit Disable Account
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Show action buttons without submit for review_again state */}
+                      {issue.status === "containment_review_again" && (
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => updateContainmentAction(issue.id, "block_ip", "Block malicious IP address")}
+                            style={{
+                              background: "var(--danger)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Block IP
+                          </button>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => updateContainmentAction(issue.id, "patch_system", "Patch vulnerable system")}
+                            style={{
+                              background: "var(--warning)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Patch System
+                          </button>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => updateContainmentAction(issue.id, "isolate_host", "Isolate compromised host")}
+                            style={{
+                              background: "var(--secondary)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Isolate Host
+                          </button>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => updateContainmentAction(issue.id, "disable_account", "Disable compromised account")}
+                            style={{
+                              background: "var(--primary)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Disable Account
+                          </button>
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => submitContainmentAction(issue.id, issue.irAction?.type || "block_ip", issue.irAction?.details || "Updated action")}
+                            style={{
+                              background: "var(--success)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              opacity: issue.locked ? 0.5 : 1,
+                              cursor: issue.locked ? "not-allowed" : "pointer"
+                            }}
+                          >
+                            Resubmit
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Show execute button when manager approved */}
+                      {issue.status === "containment_approved" && issue.irAction && (
+                        <div style={{ marginTop: 4, padding: 4, background: "rgba(34,197,94,0.1)", borderRadius: 4 }}>
+                          <div style={{ color: "#22c55e", fontWeight: "bold", fontSize: 11 }}>
+                            ✅ Action Approved: {issue.irAction.type}
+                          </div>
+                          <div style={{ color: "#aaa", fontSize: 10 }}>{issue.irAction.details}</div>
+                        </div>
+                      )}
+
+                      {/* Show submitted status */}
+                      {issue.status === "containment_action_submitted" && (
+                        <div style={{ marginTop: 4, padding: 4, background: "rgba(245,158,11,0.1)", borderRadius: 4 }}>
+                          <div style={{ color: "#f59e0b", fontWeight: "bold", fontSize: 11 }}>
+                            🟡 Action Submitted - Awaiting Manager Review
+                          </div>
+                          <div style={{ color: "#aaa", fontSize: 10 }}>{issue.irAction?.details}</div>
+                        </div>
+                      )}
+
+                      {/* Show executed status */}
+                      {issue.status === "containment_executed" && (
+                        <div style={{ marginTop: 4, padding: 4, background: "rgba(16,185,129,0.1)", borderRadius: 4 }}>
+                          <div style={{ color: "#10b981", fontWeight: "bold", fontSize: 11 }}>
+                            ✅ Containment Executed Successfully
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* 🔹 Display IR Actions */}
+                  {issue.containmentActions && issue.containmentActions.length > 0 && (
+                    <div style={{ marginTop: 8, padding: 8, background: "rgba(0,255,0,0.05)", borderRadius: 4 }}>
+                      <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>Execution Log</b>
+                      {issue.containmentActions.map((action, idx) => (
+                        <div key={idx} style={{ fontSize: 11, color: "#aaa", marginTop: 2 }}>
+                          {action.action} by {action.performedBy} at {action.timestamp?.toDate?.()?.toLocaleString() || "Unknown"}
+                        </div>
+                      ))}
                     </div>
                   )}
                   

@@ -1,88 +1,108 @@
 /**
- * socFunctions.js — Client-side HTTP function wrappers
+ * socFunctions.js — Direct Firestore operations (REVERTED FROM CLOUD FUNCTIONS)
  *
- * PURPOSE:
- *   All critical SOC actions that previously used updateDoc() directly now call
- *   Cloud Functions via HTTP. This moves state validation, role verification, and
- *   audit logging to the server — the client is untrusted.
+ * MIGRATION NOTE: This file was reverted from Cloud Functions to direct Firestore operations
+ * to resolve timeout issues. Future migration back to Cloud Functions should:
+ * 1. Restore the callFunction() dispatcher
+ * 2. Replace Firestore operations with Cloud Function calls
+ * 3. Re-enable server-side validation and state machine
  *
- * USAGE:
- *   import { callEscalateIncident, callApproveEscalation } from './utils/socFunctions';
- *   const result = await callEscalateIncident(incidentId);
- *
- * ERROR HANDLING:
- *   All functions throw Error on failure with message from server.
- *   Wrap calls in try/catch and show the error.message to the user.
+ * Current implementation uses direct Firestore operations with client-side validation.
  */
 
 import { getAuth } from "firebase/auth";
-import { app } from "../firebase"; // import the Firebase app instance
+import { doc, updateDoc, arrayUnion, serverTimestamp, getDoc, deleteDoc, collection, addDoc } from "firebase/firestore";
+import { app, db } from "../firebase";
 
 // Get the Firebase auth instance
 const auth = getAuth(app);
 
-// Base URL for Cloud Functions in asia-south1 region
-const FUNCTIONS_BASE_URL = "https://asia-south1-explain-sec.cloudfunctions.net";
-
 // ─────────────────────────────────────────────────────────────────────────────
-// HTTP CALL WRAPPERS
+// PUBLIC API — Incident Lifecycle Functions
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
  * Escalate an incident.
- * L1 users → escalates to SOC L2 directly
- * L2 users → submits escalation request to Manager queue
+ * L1 users → escalates to soc_l2 directly
+ * L2 users → submits escalation request to soc_manager queue
  */
 export async function callEscalateIncident(incidentId) {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] escalateIncident", { incidentId });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/escalateIncident`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentId })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] escalateIncident", err);
-    throw new Error(err.error || "Request failed");
-  }
+  const incidentRef = doc(db, "issues", incidentId);
+  const incidentSnap = await getDoc(incidentRef);
+  if (!incidentSnap.exists()) throw new Error("Incident not found");
 
-  const data = await res.json();
-  console.log("[HTTP Response] escalateIncident", data);
-  return data;
+  const incident = incidentSnap.data();
+
+  // Simple escalation logic (client-side for now)
+  // L1 → L2: direct reassignment
+  // L2 → IR: escalation request
+  const updateData = {
+    assignedTo: "soc_l2",
+    assignedAt: serverTimestamp(),
+    escalatedTo: "soc_l2",
+    escalationRequested: true,
+    escalationRequestedBy: user.uid,
+    escalationRequestedAt: serverTimestamp(),
+    visibleTo: ["soc_l1", "soc_l2"],
+    statusHistory: arrayUnion({
+      status: "escalation_requested",
+      note: "Escalated to SOC L2",
+      by: user.uid,
+      at: new Date().toISOString(),
+    }),
+    updatedAt: serverTimestamp(),
+  };
+
+  await updateDoc(incidentRef, updateData);
+
+  return { success: true, message: "Incident escalated" };
 }
 
 /**
- * SOC Manager approves an escalation request → assigns incident to IR Team
+ * SOC Manager approves an escalation request → assigns incident to ir
  */
 export async function callApproveEscalation(incidentId) {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] approveEscalation", { incidentId });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/approveEscalation`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentId })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] approveEscalation", err);
-    throw new Error(err.error || "Request failed");
+  const incidentRef = doc(db, "issues", incidentId);
+  const incidentSnap = await getDoc(incidentRef);
+  if (!incidentSnap.exists()) throw new Error("Incident not found");
+
+  const incident = incidentSnap.data();
+
+  if (incident.escalationApproved !== true) {
+    throw new Error("Incident not pending escalation approval");
   }
 
-  const data = await res.json();
-  console.log("[HTTP Response] approveEscalation", data);
-  return data;
+  const updateData = {
+    escalationApproved: true,
+    escalationApprovedBy: user.uid,
+    escalationApprovedAt: serverTimestamp(),
+    assignedTo: "ir",
+    assignedAt: serverTimestamp(),
+    visibleTo: ["soc_l2", "soc_manager", "ir"],
+    escalatedTo: "ir",
+    locked: false,
+    statusHistory: arrayUnion({
+      status: "escalation_approved",
+      note: "Escalation approved by SOC Manager — assigned to ir",
+      by: user.uid,
+      at: new Date().toISOString(),
+    }),
+    updatedAt: serverTimestamp(),
+  };
+
+  await updateDoc(incidentRef, updateData);
+  return { success: true, message: "Escalation approved, assigned to ir" };
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONVENIENCE WRAPPERS
+// ─────────────────────────────────────────────────────────────────────────────
 
 /**
  * SOC Manager denies an escalation request → returns incident to investigation
@@ -91,54 +111,56 @@ export async function callApproveEscalation(incidentId) {
 export async function callDenyEscalation(incidentId, reason = "") {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] denyEscalation", { incidentId, reason });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/denyEscalation`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentId, reason })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] denyEscalation", err);
-    throw new Error(err.error || "Request failed");
-  }
+  const incidentRef = doc(db, "issues", incidentId);
+  const incidentSnap = await getDoc(incidentRef);
+  if (!incidentSnap.exists()) throw new Error("Incident not found");
 
-  const data = await res.json();
-  console.log("[HTTP Response] denyEscalation", data);
-  return data;
+  const incident = incidentSnap.data();
+  const resetStatus = incident.status === "escalation_pending" ? "in_progress" : incident.status;
+
+  const updateData = {
+    status: resetStatus,
+    escalationRequested: false,
+    escalationDenied: true,
+    escalationDeniedBy: user.uid,
+    escalationDeniedAt: serverTimestamp(),
+    locked: false,
+    governanceLock: false,
+    statusHistory: arrayUnion({
+      status: "escalation_denied",
+      note: `Escalation denied by SOC Manager. Reason: ${reason || "None provided"}`,
+      by: user.uid,
+      at: new Date().toISOString(),
+    }),
+    updatedAt: serverTimestamp(),
+  };
+
+  await updateDoc(incidentRef, updateData);
+  return { success: true, message: "Escalation denied — incident returned to investigation" };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// CONVENIENCE WRAPPERS
+// ─────────────────────────────────────────────────────────────────────────────
+
 /**
- * IR Team performs a containment action on an assigned incident
+ * ir performs a containment action on an assigned incident
  * @param {string} actionType  One of: isolate_host | block_ip | disable_account |
  *                             terminate_session | quarantine_file
  */
 export async function callPerformContainment(incidentId, actionType) {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] performContainment", { incidentId, actionType });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/performContainment`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentId, actionType })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] performContainment", err);
-    throw new Error(err.error || "Request failed");
-  }
+  const incidentRef = doc(db, "issues", incidentId);
+  const updateData = {
+    status: "containment_pending",
+    containmentAction: actionType,
+  };
 
-  const data = await res.json();
-  console.log("[HTTP Response] performContainment", data);
-  return data;
+  await updateDoc(incidentRef, updateData);
+  return { success: true, message: `Containment action ${actionType} performed` };
 }
 
 /**
@@ -147,25 +169,26 @@ export async function callPerformContainment(incidentId, actionType) {
 export async function callApproveContainment(incidentId) {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] approveContainment", { incidentId });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/approveContainment`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentId })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] approveContainment", err);
-    throw new Error(err.error || "Request failed");
-  }
+  const incidentRef = doc(db, "issues", incidentId);
+  const updateData = {
+    status: "resolved",
+    resolvedAt: serverTimestamp(),
+    resolvedBy: user.uid,
+    containmentApprovedBy: user.uid,
+    containmentApprovedAt: serverTimestamp(),
+    readyForManagerReview: false,
+    statusHistory: arrayUnion({
+      status: "resolved",
+      note: "Containment approved and incident resolved by SOC Manager",
+      by: user.uid,
+      at: new Date().toISOString(),
+    }),
+    updatedAt: serverTimestamp(),
+  };
 
-  const data = await res.json();
-  console.log("[HTTP Response] approveContainment", data);
-  return data;
+  await updateDoc(incidentRef, updateData);
+  return { success: true, message: "Containment approved — incident resolved" };
 }
 
 /**
@@ -175,25 +198,24 @@ export async function callApproveContainment(incidentId) {
 export async function callLockIncident(incidentId, lock) {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] lockIncident", { incidentId, lock });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/lockIncident`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentId, lock })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] lockIncident", err);
-    throw new Error(err.error || "Request failed");
-  }
+  const incidentRef = doc(db, "issues", incidentId);
+  const updateData = {
+    locked: lock,
+    governanceLock: lock,
+    lockedBy: lock ? user.uid : null,
+    lockedAt: lock ? serverTimestamp() : null,
+    statusHistory: arrayUnion({
+      status: `governance_${lock ? "locked" : "unlocked"}`,
+      note: `Incident ${lock ? "locked" : "unlocked"} by SOC Manager`,
+      by: user.uid,
+      at: new Date().toISOString(),
+    }),
+    updatedAt: serverTimestamp(),
+  };
 
-  const data = await res.json();
-  console.log("[HTTP Response] lockIncident", data);
-  return data;
+  await updateDoc(incidentRef, updateData);
+  return { success: true, message: `Incident ${lock ? "locked" : "unlocked"}` };
 }
 
 /**
@@ -202,25 +224,19 @@ export async function callLockIncident(incidentId, lock) {
 export async function callUpdateRole(targetUid, newRole, newTeam, newAnalystLevel) {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] updateRole", { targetUid, newRole, newTeam, newAnalystLevel });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/updateRole`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ targetUid, newRole, newTeam, newAnalystLevel })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] updateRole", err);
-    throw new Error(err.error || "Request failed");
-  }
+  const userRef = doc(db, "users", targetUid);
+  const updateData = {
+    role: newRole,
+    roleUpdatedBy: user.uid,
+    roleUpdatedAt: serverTimestamp(),
+  };
 
-  const data = await res.json();
-  console.log("[HTTP Response] updateRole", data);
-  return data;
+  if (newTeam) updateData.team = newTeam;
+  if (newAnalystLevel) updateData.analystLevel = newAnalystLevel;
+
+  await updateDoc(userRef, updateData);
+  return { success: true, message: `Role updated to ${newRole}` };
 }
 
 /**
@@ -232,25 +248,39 @@ export async function callUpdateRole(targetUid, newRole, newTeam, newAnalystLeve
 export async function callUpdateIncidentStatus(incidentId, nextStatus, note = "") {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] updateIncidentStatus", { incidentId, nextStatus, note });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/updateIncidentStatus`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentId, nextStatus, note })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] updateIncidentStatus", err);
-    throw new Error(err.error || "Request failed");
+  const incidentRef = doc(db, "issues", incidentId);
+  const updateData = {
+    status: nextStatus,
+    statusHistory: arrayUnion({
+      status: nextStatus,
+      note: note || `Status updated to ${nextStatus}`,
+      by: user.uid,
+      at: new Date().toISOString(),
+    }),
+    updatedAt: serverTimestamp(),
+  };
+
+  // FIX: When L1 confirms threat, automatically escalate to L2
+  if (nextStatus === "confirmed_threat") {
+    updateData.escalatedTo = "soc_l2";
+    updateData.escalatedAt = serverTimestamp();
+    updateData.assignedTo = "soc_l2";
+    updateData.assignedAt = serverTimestamp();
+    updateData.escalationRequested = true;
   }
 
-  const data = await res.json();
-  console.log("[HTTP Response] updateIncidentStatus", data);
-  return data;
+  if (nextStatus === "resolved") {
+    updateData.resolvedAt = serverTimestamp();
+    updateData.resolvedBy = user.uid;
+  }
+  if (nextStatus === "in_progress") {
+    updateData.triagedBy = user.uid;
+    updateData.triageStartedAt = serverTimestamp();
+  }
+
+  await updateDoc(incidentRef, updateData);
+  return { success: true, message: `Status updated to ${nextStatus}` };
 }
 
 /**
@@ -260,49 +290,112 @@ export async function callUpdateIncidentStatus(incidentId, nextStatus, note = ""
  * @param {string} actionType  One of:
  *   OVERRIDE_DECISION | SLA_OVERRIDE | TRANSFER_OWNERSHIP |
  *   CONVERT_TO_THREAT_HUNT | REOPEN_INCIDENT | REJECT_CONTAINMENT |
- *   ACCEPT_RISK | TAG_RCA | TAG_PIR
- * @param {object} payload     Action-specific data. reason is REQUIRED for all.
- *
- * Examples:
- *   callGovernanceAction(id, "SLA_OVERRIDE",         { newUrgency: "critical", reason: "SLA breach risk" })
- *   callGovernanceAction(id, "TRANSFER_OWNERSHIP",   { newAssignedTo: "IR Team", reason: "Escalating severity" })
- *   callGovernanceAction(id, "CONVERT_TO_THREAT_HUNT",{ reason: "Lateral movement suspected" })
- *   callGovernanceAction(id, "OVERRIDE_DECISION",    { targetField: "triageStatus", newValue: "confirmed", reason: "..." })
- *   callGovernanceAction(id, "ACCEPT_RISK",          { reason: "Risk below threshold" })
- *   callGovernanceAction(id, "TAG_RCA",              { reason: "Post-breach analysis required" })
- *   callGovernanceAction(id, "TAG_PIR",              { reason: "Mandatory PIR for critical incidents" })
- *   callGovernanceAction(id, "REOPEN_INCIDENT",      { reason: "New IOCs found" })
- *   callGovernanceAction(id, "REJECT_CONTAINMENT",   { reason: "Containment incomplete" })
+ *   ACCEPT_RISK | TAG_RCA | TAG_PIR | ADD_EVIDENCE | UPDATE_RISK_SCORE | UPDATE_TAGS
+ * @param {object} payload     Action-specific data. reason is REQUIRED for most.
  */
 export async function callGovernanceAction(incidentId, actionType, payload = {}) {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] governanceActions", { incidentId, actionType, payload });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/governanceActions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentId, actionType, payload })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] governanceActions", err);
-    throw new Error(err.error || "Request failed");
+  const incidentRef = doc(db, "issues", incidentId);
+  const incidentSnap = await getDoc(incidentRef);
+  if (!incidentSnap.exists()) throw new Error("Incident not found");
+
+  const incident = incidentSnap.data();
+  const previousStatus = incident.status;
+  let updateData = { updatedAt: serverTimestamp() };
+
+  switch (actionType) {
+    case "TRANSFER_OWNERSHIP":
+      updateData.assignedTo = payload.newAssignedTo;
+      updateData.assignedAt = serverTimestamp();
+      updateData.ownershipTransferred = true;
+      updateData.transferBy = user.uid;
+      updateData.statusHistory = arrayUnion({
+        status: "ownership_transfer",
+        note: `Transferred to ${payload.newAssignedTo} by SOC Manager. Reason: ${payload.reason}`,
+        by: user.uid,
+        at: new Date().toISOString(),
+      });
+      break;
+
+    case "UPDATE_TAGS":
+      const tags = payload.tags;
+      if (!Array.isArray(tags)) throw new Error("tags must be an array");
+      const sanitized = [...new Set(tags.map(t => String(t).trim().toLowerCase()).filter(Boolean))];
+      updateData.tags = sanitized;
+      break;
+
+    case "REOPEN_INCIDENT":
+      updateData.status = "reopened";
+      updateData.reopenedAt = serverTimestamp();
+      updateData.reopenedBy = user.uid;
+      updateData.statusHistory = arrayUnion({
+        status: "reopened",
+        note: `Reopened by SOC Manager. Reason: ${payload.reason}`,
+        by: user.uid,
+        at: new Date().toISOString(),
+      });
+      break;
+
+    case "ACCEPT_RISK":
+      updateData.status = "risk_accepted";
+      updateData.riskAccepted = true;
+      updateData.riskAcceptedBy = user.uid;
+      updateData.riskAcceptedAt = serverTimestamp();
+      updateData.statusHistory = arrayUnion({
+        status: "risk_accepted",
+        note: `Risk accepted by SOC Manager. Reason: ${payload.reason}`,
+        by: user.uid,
+        at: new Date().toISOString(),
+      });
+      break;
+
+    case "ADD_EVIDENCE":
+      const { type, content } = payload;
+      if (!type) throw new Error("Missing type for ADD_EVIDENCE");
+      if (!content) throw new Error("Missing content for ADD_EVIDENCE");
+
+      await addDoc(collection(db, "issues", incidentId, "evidence"), {
+        type,
+        content,
+        createdAt: serverTimestamp(),
+        createdBy: user.uid,
+      });
+      return { success: true, action: actionType, message: "Evidence added" };
+
+    case "UPDATE_RISK_SCORE":
+      const { riskScore } = payload;
+      if (riskScore === undefined || riskScore === null) throw new Error("Missing riskScore");
+      if (typeof riskScore !== "number" || riskScore < 0 || riskScore > 100) throw new Error("riskScore must be between 0 and 100");
+      updateData.riskScore = riskScore;
+      break;
+
+    default:
+      throw new Error(`Action ${actionType} not yet implemented`);
   }
 
-  const data = await res.json();
-  console.log("[HTTP Response] governanceActions", data);
-  return data;
+  await updateDoc(incidentRef, updateData);
+  return { success: true, action: actionType, message: `${actionType} completed successfully` };
 }
 
-// ── Phase 2: Incident Intelligence Wrappers ──────────────────────────────────
+/**
+ * Admin permanently deletes a user from Firebase Auth + Firestore.
+ * NOTE: Client SDK cannot delete other Auth users. This function only deletes from Firestore.
+ * Auth user deletion requires Admin SDK (Cloud Function).
+ */
+export async function callDeleteUser(targetUid) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("User not authenticated");
+
+  // Only delete from Firestore for now
+  const userRef = doc(db, "users", targetUid);
+  await deleteDoc(userRef);
+  return { success: true, message: "User deleted from Firestore (Auth deletion requires Admin SDK)" };
+}
 
 /**
  * Update tags on an incident.
- * @param {string} incidentId
  * @param {string[]} tags - array of tag strings
  */
 export async function callUpdateTags(incidentId, tags) {
@@ -311,25 +404,19 @@ export async function callUpdateTags(incidentId, tags) {
 
 /**
  * Add evidence to an incident.
- * @param {string} incidentId
  * @param {Object} evidence - { type: "file"|"link"|"note"|"screenshot", content?, url?, description? }
  */
 export async function callAddEvidence(incidentId, evidence) {
-  return callGovernanceAction(incidentId, "ADD_EVIDENCE", { evidence });
-}
-
-/**
- * Update risk assessment on an incident.
- * @param {string} incidentId
- * @param {Object} params - { riskScore?, confidenceScore?, attackStage?, ownerUid? }
- */
-export async function callUpdateRiskScore(incidentId, { riskScore, confidenceScore, attackStage, ownerUid } = {}) {
-  return callGovernanceAction(incidentId, "UPDATE_RISK_SCORE", {
-    riskScore, confidenceScore, attackStage, ownerUid,
+  const content = evidence.content || evidence.url || evidence.description || "";
+  return callGovernanceAction(incidentId, "ADD_EVIDENCE", {
+    type: evidence.type,
+    content,
   });
 }
 
-// ── Phase 4: Bulk Operations ─────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// Phase 4: Bulk Operations
+// ─────────────────────────────────────────────────────────────────────────────
 
 /**
  * Execute a governance action across multiple incidents.
@@ -342,23 +429,34 @@ export async function callUpdateRiskScore(incidentId, { riskScore, confidenceSco
 export async function callBulkGovernanceAction(incidentIds, actionType, payload = {}) {
   const user = auth.currentUser;
   if (!user) throw new Error("User not authenticated");
-  
-  const token = await user.getIdToken();
-  console.log("[HTTP Request] bulkGovernanceAction", { incidentIds, actionType, payload });
-  
-  const res = await fetch(`${FUNCTIONS_BASE_URL}/bulkGovernanceAction`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
-    body: JSON.stringify({ incidentIds, actionType, payload })
-  });
 
-  if (!res.ok) {
-    const err = await res.json();
-    console.error("[HTTP Error] bulkGovernanceAction", err);
-    throw new Error(err.error || "Request failed");
+  if (!Array.isArray(incidentIds) || incidentIds.length === 0) {
+    throw new Error("incidentIds must be a non-empty array");
+  }
+  if (incidentIds.length > 20) {
+    throw new Error("Maximum 20 incidents per bulk operation");
   }
 
-  const data = await res.json();
-  console.log("[HTTP Response] bulkGovernanceAction", data);
-  return data;
+  const results = { success: [], failed: [], skipped: [] };
+
+  for (const incidentId of incidentIds) {
+    try {
+      await callGovernanceAction(incidentId, actionType, payload);
+      results.success.push(incidentId);
+    } catch (err) {
+      results.failed.push({ incidentId, error: err.message });
+    }
+  }
+
+  return { success: true, results };
+}
+
+/**
+ * Update risk assessment on an incident.
+ * @param {Object} params - { riskScore?, confidenceScore?, attackStage?, ownerUid? }
+ */
+export async function callUpdateRiskScore(incidentId, { riskScore, confidenceScore, attackStage, ownerUid } = {}) {
+  return callGovernanceAction(incidentId, "UPDATE_RISK_SCORE", {
+    riskScore, confidenceScore, attackStage, ownerUid,
+  });
 }

@@ -20,4 +20,5 @@ exports.updateRole         = socActions.updateRole;
 exports.updateIncidentStatus = socActions.updateIncidentStatus;
 exports.governanceActions    = socActions.governanceActions;
 exports.bulkGovernanceAction = socActions.bulkGovernanceAction; // Phase 4
+exports.deleteUser           = socActions.deleteUser;           // Admin-only user deletion
 

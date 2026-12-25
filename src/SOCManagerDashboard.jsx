@@ -7,10 +7,13 @@ import {
   doc,
   getDoc,
   serverTimestamp,
+  updateDoc,
+  where,
 } from "firebase/firestore";
 import { useNavigate } from "react-router-dom";
 import { auth, db } from "./firebase";
 import { onAuthStateChanged } from "firebase/auth";
+import { normalizeRole, isVisibleToRole } from "./utils/roleNormalization";
 import {
   callApproveEscalation,
   callDenyEscalation,
@@ -48,16 +51,35 @@ export default function SOCManagerDashboard() {
     }
   };
 
-  // ✅ SECURITY HARDENED — approveContainment calls Cloud Function (server validates manager role)
-  const approveContainment = async (issueId) => {
-    console.log("🔘 Button clicked: approveContainment for incident", issueId);
+  // 🔹 NEW: approveContainmentRequest — Manager approves L2 containment request and sends to IR
+  const approveContainmentRequest = async (issueId) => {
+    console.log("🔘 Button clicked: approveContainmentRequest for incident", issueId);
     if (!authorized) { alert("Unauthorized"); return; }
     try {
-      const result = await callApproveContainment(issueId);
-      alert(result.message || "✅ Containment approved and incident resolved");
+      const issueRef = doc(db, "issues", issueId);
+      const issueSnap = await getDoc(issueRef);
+      const issue = issueSnap.data();
+
+      // Only approve if L2 submitted request
+      if (issue.status !== "containment_pending_approval") {
+        alert("❌ Cannot approve: L2 must submit containment request first");
+        return;
+      }
+
+      await updateDoc(issueRef, {
+        status: "containment_in_progress",
+        escalatedTo: "ir",
+        visibleTo: ["soc_l2", "soc_manager", "ir"], // Always preserve L2 visibility
+        approvalStatus: "approved",
+        approvedBy: auth.currentUser?.uid,
+        approvedAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      console.log(`🔵 MANAGER DECISION:`, { status: "containment_in_progress", escalatedTo: "ir", approvedBy: auth.currentUser?.uid });
+      alert("✅ Containment request approved — escalated to IR");
     } catch (err) {
-      alert("Failed to approve containment: " + (err?.message || "Unknown error"));
-      console.error("approveContainment error:", err);
+      alert("Failed to approve containment request: " + (err?.message || "Unknown error"));
+      console.error("approveContainmentRequest error:", err);
     }
   };
 
@@ -69,7 +91,7 @@ export default function SOCManagerDashboard() {
     if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
     try {
       const result = await callGovernanceAction(issueId, "REJECT_CONTAINMENT", { reason });
-      alert(result.message || "❌ Containment rejected — returned to IR Team");
+      alert(result.message || "❌ Containment rejected — returned to ir");
     } catch (err) {
       alert("Failed to reject containment: " + (err?.message || "Unknown error"));
       console.error("rejectContainment error:", err);
@@ -82,7 +104,7 @@ export default function SOCManagerDashboard() {
     if (!authorized) { alert("Unauthorized"); return; }
     try {
       const result = await callApproveEscalation(issueId);
-      alert(result.message || "✅ Escalation approved — IR Team assigned");
+      alert(result.message || "✅ Escalation approved — ir assigned");
     } catch (err) {
       alert("Failed to approve escalation: " + (err?.message || "Unknown error"));
       console.error("approveEscalation error:", err);
@@ -101,6 +123,158 @@ export default function SOCManagerDashboard() {
     } catch (err) {
       alert("Failed to reopen: " + (err?.message || "Unknown error"));
       console.error("reopenIncident error:", err);
+    }
+  };
+
+  // 🔹 NEW: approveContainmentAction — Manager approves IR containment action
+  const approveContainmentAction = async (issueId) => {
+    console.log("🔘 Button clicked: approveContainmentAction for incident", issueId);
+    if (!authorized) { alert("Unauthorized"); return; }
+    try {
+      const issueRef = doc(db, "issues", issueId);
+      const issueSnap = await getDoc(issueRef);
+      const issue = issueSnap.data();
+
+      // Only approve if IR submitted action
+      if (issue.status !== "containment_action_submitted") {
+        alert("❌ Cannot approve: IR must submit action first");
+        return;
+      }
+
+      await updateDoc(issueRef, {
+        status: "containment_completed",
+        visibleTo: ["soc_l2", "soc_manager"], // Remove IR from active workflow
+        managerDecision: {
+          status: "approved",
+          comment: "Action approved by SOC Manager",
+          decidedBy: auth.currentUser?.uid,
+          timestamp: serverTimestamp()
+        },
+        approvedBy: auth.currentUser?.uid,
+        approvedAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      console.log(`🔵 MANAGER DECISION:`, { status: "containment_completed", decidedBy: auth.currentUser?.uid });
+      alert("✅ Containment action approved — workflow completed");
+    } catch (err) {
+      alert("Failed to approve containment action: " + (err?.message || "Unknown error"));
+      console.error("approveContainmentAction error:", err);
+    }
+  };
+
+  // 🔹 NEW: rejectContainmentAction — Manager rejects IR containment action
+  const rejectContainmentAction = async (issueId) => {
+    console.log("🔘 Button clicked: rejectContainmentAction for incident", issueId);
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for rejecting containment action (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
+    try {
+      const issueRef = doc(db, "issues", issueId);
+      const issueSnap = await getDoc(issueRef);
+      const issue = issueSnap.data();
+
+      // Only reject if IR submitted action
+      if (issue.status !== "containment_action_submitted") {
+        alert("❌ Cannot reject: IR must submit action first");
+        return;
+      }
+
+      await updateDoc(issueRef, {
+        status: "containment_rejected",
+        visibleTo: ["soc_l2", "soc_manager", "ir"], // Always preserve L2 visibility
+        managerDecision: {
+          status: "rejected",
+          comment: reason,
+          decidedBy: auth.currentUser?.uid,
+          timestamp: serverTimestamp()
+        },
+        updatedAt: serverTimestamp()
+      });
+      console.log(`🔵 MANAGER DECISION:`, { status: "rejected", comment: reason, decidedBy: auth.currentUser?.uid });
+      alert("✅ Containment action rejected — IR can resubmit");
+    } catch (err) {
+      alert("Failed to reject containment action: " + (err?.message || "Unknown error"));
+      console.error("rejectContainmentAction error:", err);
+    }
+  };
+
+  // 🔹 NEW: requestContainmentReview — Manager asks IR to review action
+  const requestContainmentReview = async (issueId) => {
+    console.log("🔘 Button clicked: requestContainmentReview for incident", issueId);
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for requesting review (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
+    try {
+      const issueRef = doc(db, "issues", issueId);
+      const issueSnap = await getDoc(issueRef);
+      const issue = issueSnap.data();
+
+      // Only request review if IR submitted action
+      if (issue.status !== "containment_action_submitted") {
+        alert("❌ Cannot request review: IR must submit action first");
+        return;
+      }
+
+      await updateDoc(issueRef, {
+        status: "containment_review_again",
+        visibleTo: ["soc_l2", "soc_manager", "ir"], // Always preserve L2 visibility
+        managerDecision: {
+          status: "review_again",
+          comment: reason,
+          decidedBy: auth.currentUser?.uid,
+          timestamp: serverTimestamp()
+        },
+        updatedAt: serverTimestamp()
+      });
+      console.log(`🔵 MANAGER DECISION:`, { status: "review_again", comment: reason, decidedBy: auth.currentUser?.uid });
+      alert("✅ Review requested — IR can resubmit action");
+    } catch (err) {
+      alert("Failed to request review: " + (err?.message || "Unknown error"));
+      console.error("requestContainmentReview error:", err);
+    }
+  };
+
+  // 🔹 NEW: rejectContainmentRequest — reject L2 containment request and return to L2
+  const rejectContainmentRequest = async (issueId) => {
+    console.log("🔘 Button clicked: rejectContainmentRequest for incident", issueId);
+    if (!authorized) { alert("Unauthorized"); return; }
+    const reason = prompt("Reason for rejecting containment request (required):");
+    if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
+    try {
+      const issueRef = doc(db, "issues", issueId);
+      await updateDoc(issueRef, {
+        status: "investigation_l2",
+        escalatedTo: "soc_l2",
+        visibleTo: ["soc_l2"],
+        containmentRequested: false,
+        approvalStatus: "rejected",
+        rejectedBy: auth.currentUser?.uid,
+        rejectedAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      alert("✅ Containment request rejected — returned to L2 investigation");
+    } catch (err) {
+      alert("Failed to reject containment request: " + (err?.message || "Unknown error"));
+      console.error("rejectContainmentRequest error:", err);
+    }
+  };
+
+  // 🔹 NEW: executeContainment — execute containment action for IR
+  const executeContainment = async (issueId) => {
+    console.log("🔘 Button clicked: executeContainment for incident", issueId);
+    if (!authorized) { alert("Unauthorized"); return; }
+    try {
+      const issueRef = doc(db, "issues", issueId);
+      await updateDoc(issueRef, {
+        status: "containment_executed",
+        executedBy: auth.currentUser?.uid,
+        executedAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      alert("✅ Containment executed successfully");
+    } catch (err) {
+      alert("Failed to execute containment: " + (err?.message || "Unknown error"));
+      console.error("executeContainment error:", err);
     }
   };
 
@@ -253,13 +427,13 @@ export default function SOCManagerDashboard() {
     if (!authorized) { alert("Unauthorized"); return; }
     try {
       const result = await callApproveEscalation(issueId);
-      alert(result.message || "✅ Incident escalated to IR Team");
+      alert(result.message || "✅ Incident escalated to ir");
     } catch (err) {
       // If escalation was already approved, try TRANSFER_OWNERSHIP instead
       if (err?.code === "functions/already-exists" || err?.message?.includes("already")) {
-        const reason = prompt("Incident already approved. Transfer to IR Team? Enter reason:");
+        const reason = prompt("Incident already approved. Transfer to ir? Enter reason:");
         if (!reason) return;
-        await callGovernanceAction(issueId, "TRANSFER_OWNERSHIP", { newAssignedTo: "IR Team", reason });
+        await callGovernanceAction(issueId, "TRANSFER_OWNERSHIP", { newAssignedTo: "ir", reason });
         return;
       }
       alert("IR escalation failed: " + (err?.message || "Unknown error"));
@@ -346,6 +520,7 @@ export default function SOCManagerDashboard() {
 
     const q = query(
       collection(db, "issues"),
+      where("isDeleted", "!=", true),
       orderBy("createdAt", "desc")
     );
 
@@ -354,10 +529,17 @@ export default function SOCManagerDashboard() {
         id: doc.id,
         ...doc.data()
       }));
-      setIssues(
-        data.filter(issue => issue.isDeleted !== true)
-      );
-      console.log("REALTIME UPDATE: Incidents updated", data.length);
+      
+      // Normalize role for manager query
+      const normalizedRole = normalizeRole("soc_manager");
+      console.log(`🔵 MANAGER ROLE NORMALIZATION - Raw role: "soc_manager" → Normalized: "${normalizedRole}"`);
+      
+      // Use unified visibility function for manager query
+      const filtered = data.filter(i => isVisibleToRole(i, normalizedRole));
+      setIssues(filtered);
+      console.log("ROLE:", normalizedRole);
+      console.log("VISIBLE INCIDENTS:", filtered);
+      console.log("REALTIME UPDATE: Incidents updated", filtered.length);
     }, (error) => {
       console.error("Firestore listener error (incidents):", error);
     });
@@ -398,7 +580,7 @@ export default function SOCManagerDashboard() {
 
   // 👥 Analyst Workload Data
   const analystWorkload = useMemo(() => {
-    const analysts = ["SOC L1", "SOC L2", "IR Team", "Threat Hunter"];
+    const analysts = ["soc_l1", "soc_l2", "ir", "threat_hunter"];
     return analysts.map(analyst => {
       const analystIssues = issues.filter(i => 
         i.assignedTo === analyst && !i.isDeleted
@@ -419,11 +601,24 @@ export default function SOCManagerDashboard() {
     });
   }, [issues]);
 
-  // 🛡️ STEP 6 — Containment Queue (Fixed)
+  // 🛡️ STEP 6 — Containment Queue (Enterprise Workflow)
   const containmentQueue = useMemo(() => {
-    return issues.filter(i => 
-      i.readyForManagerReview === true && !i.isDeleted
+    const filtered = issues.filter(i =>
+      [
+        "containment_in_progress",
+        "containment_action_submitted",
+        "containment_completed",
+        "containment_rejected",
+        "containment_review_again",
+        "containment_executed",
+        // Legacy compatibility
+        "containment_pending_approval",
+        "containment_approved",
+        "containment_executed"
+      ].includes(i.status) && !i.isDeleted
     );
+    console.log("Containment queue:", filtered);
+    return filtered;
   }, [issues]);
 
   // 🚨 STEP 2 — Manager Escalation Queue (Fixed)
@@ -689,10 +884,10 @@ export default function SOCManagerDashboard() {
                   }}
                 >
                   <option value="">Assign To...</option>
-                  <option value="SOC L1">SOC L1</option>
-                  <option value="SOC L2">SOC L2</option>
-                  <option value="IR Team">IR Team</option>
-                  <option value="Threat Hunter">Threat Hunter</option>
+                  <option value="soc_l1">soc_l1</option>
+                  <option value="soc_l2">soc_l2</option>
+                  <option value="ir">ir</option>
+                  <option value="threat_hunter">threat_hunter</option>
                 </select>
                 <button 
                   onClick={() => {
@@ -874,142 +1069,197 @@ export default function SOCManagerDashboard() {
 
       {/* 4. Containment Approval Queue */}
       <div style={glassPanel}>
-        <h2 style={{ color: "#fff", marginBottom: "20px" }}>🛡️ Containment Approval Queue</h2>
+        <h2 style={{ color: "#fff", marginBottom: "20px" }}>🛡️ Containment Lifecycle</h2>
         {containmentQueue.length === 0 ? (
           <div style={{ color: "#aaa", textAlign: "center", padding: "20px" }}>
-            No containment requests pending approval
+            No containment requests
           </div>
         ) : (
           <div style={{ display: "grid", gap: "12px" }}>
-            {containmentQueue.map((incident) => (
-              <div key={incident.id} style={{
-                background: "rgba(255,255,255,0.05)",
-                padding: "12px",
-                borderRadius: "8px",
-                border: "1px solid rgba(255,255,255,0.1)"
-              }}>
-                <div style={{ color: "#fff", fontWeight: "bold", marginBottom: "8px" }}>
-                  {incident.title}
-                  {incident.readyForManagerReview && (
-                    <span style={{
-                      background: "#8b5cf6",
-                      color: "white",
-                      padding: "4px 10px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      marginLeft: "10px"
-                    }}>
-                      🔍 Ready for Review
-                    </span>
-                  )}
-                </div>
-                <div style={{ color: "#aaa", fontSize: "12px", marginBottom: "8px" }}>
-                  <div>Action Taken: {incident.containmentActionTaken || "Unknown"}</div>
-                  <div>Completed At: {incident.containmentCompletedAt?.toDate?.()?.toLocaleString() || "Unknown"}</div>
-                  <div>Assigned To: {incident.assignedTo || "Unknown"}</div>
-                </div>
-                <div style={{ display: "flex", gap: "8px" }}>
-                  <button 
-                    disabled={!authorized}
-                    title={!authorized ? "Incident locked by SOC Manager" : ""}
-                    style={{ 
-                      padding: "6px 12px", 
-                      borderRadius: "4px", 
-                      background: "var(--success)", 
-                      color: "#fff", 
-                      opacity: !authorized ? 0.4 : 1,
-                      cursor: !authorized ? "not-allowed" : "pointer"
-                    }}
-                    onClick={() => approveContainment(incident.id)}
-                  >
-                    Approve Containment
-                  </button>
-                  <button 
-                    disabled={!authorized}
-                    title={!authorized ? "Incident locked by SOC Manager" : ""}
-                    style={{ 
-                      padding: "6px 12px", 
-                      borderRadius: "4px", 
-                      background: "rgba(239,68,68,0.2)", 
-                      color: "#fff", 
-                      border: "1px solid rgba(239,68,68,0.3)",
-                      cursor: "pointer"
-                    }}
-                    onClick={() => rejectContainment(incident.id)}
-                  >
-                    Reject Containment
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+            {containmentQueue.map((incident) => {
+              const getStatusBadge = () => {
+                switch (incident.status) {
+                  case "containment_in_progress":
+                    return <span style={{ background: "#6366f1", color: "white", padding: "4px 10px", borderRadius: "6px", fontSize: "12px", marginLeft: "10px" }}>🔵 In Progress</span>;
+                  case "containment_action_submitted":
+                    return <span style={{ background: "#f59e0b", color: "white", padding: "4px 10px", borderRadius: "6px", fontSize: "12px", marginLeft: "10px" }}>🟡 Manager Review</span>;
+                  case "containment_completed":
+                    return <span style={{ background: "#22c55e", color: "white", padding: "4px 10px", borderRadius: "6px", fontSize: "12px", marginLeft: "10px" }}>✅ Completed</span>;
+                  case "containment_approved":
+                    return <span style={{ background: "#22c55e", color: "white", padding: "4px 10px", borderRadius: "6px", fontSize: "12px", marginLeft: "10px" }}>🟢 Approved</span>;
+                  case "containment_rejected":
+                    return <span style={{ background: "#ef4444", color: "white", padding: "4px 10px", borderRadius: "6px", fontSize: "12px", marginLeft: "10px" }}>🔴 Rejected</span>;
+                  case "containment_review_again":
+                    return <span style={{ background: "#8b5cf6", color: "white", padding: "4px 10px", borderRadius: "6px", fontSize: "12px", marginLeft: "10px" }}>� Review Again</span>;
+                  case "containment_executed":
+                    return <span style={{ background: "#10b981", color: "white", padding: "4px 10px", borderRadius: "6px", fontSize: "12px", marginLeft: "10px" }}>✅ Executed</span>;
+                  // Legacy compatibility
+                  case "containment_pending_approval":
+                    return <span style={{ background: "#f59e0b", color: "white", padding: "4px 10px", borderRadius: "6px", fontSize: "12px", marginLeft: "10px" }}>🟡 Waiting Approval</span>;
+                  default:
+                    return null;
+                }
+              };
 
-      {/* 4.5 - 🚨 Escalation Approval Queue */}
-      <div style={glassPanel}>
-        <h2 style={{ color: "#fff", marginBottom: "20px" }}>🚨 Escalation Approval Queue</h2>
-        {escalationQueue.length === 0 ? (
-          <div style={{ color: "#aaa", textAlign: "center", padding: "20px" }}>
-            No escalation requests pending approval
-          </div>
-        ) : (
-          <div style={{ display: "grid", gap: "12px" }}>
-            {escalationQueue.map((incident) => (
-              <div key={incident.id} style={{
-                background: "rgba(255,255,255,0.05)",
-                padding: "12px",
-                borderRadius: "8px",
-                border: "1px solid rgba(255,255,255,0.1)"
-              }}>
-                <div style={{ color: "#fff", fontWeight: "bold", marginBottom: "8px" }}>
-                  {incident.title}
-                  <span style={{
-                    background: "#f59e0b",
-                    color: "white",
-                    padding: "4px 10px",
-                    borderRadius: "6px",
-                    fontSize: "12px",
-                    marginLeft: "10px"
-                  }}>
-                    🚨 Escalation Requested
-                  </span>
+              return (
+                <div key={incident.id} style={{
+                  background: "rgba(255,255,255,0.05)",
+                  padding: "12px",
+                  borderRadius: "8px",
+                  border: "1px solid rgba(255,255,255,0.1)"
+                }}>
+                  <div style={{ color: "#fff", fontWeight: "bold", marginBottom: "8px" }}>
+                    {incident.title}
+                    {getStatusBadge()}
+                  </div>
+                  <div style={{ color: "#aaa", fontSize: "12px", marginBottom: "8px" }}>
+                    <div>Status: {incident.status || "Unknown"}</div>
+                    <div>Assigned To: {incident.assignedTo || "Unknown"}</div>
+                    {incident.approvedBy && <div>Approved By: {incident.approvedBy}</div>}
+                    {incident.executedBy && <div>Executed By: {incident.executedBy}</div>}
+                  </div>
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    {/* Enterprise workflow - IR action submitted for manager review */}
+                    {incident.status === "containment_action_submitted" && authorized && (
+                      <>
+                        <button
+                          disabled={!authorized}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "4px",
+                            background: "var(--success)",
+                            color: "#fff",
+                            cursor: "pointer"
+                          }}
+                          onClick={() => approveContainmentAction(incident.id)}
+                        >
+                          Approve Action
+                        </button>
+                        <button
+                          disabled={!authorized}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "4px",
+                            background: "rgba(239,68,68,0.2)",
+                            color: "#fff",
+                            border: "1px solid rgba(239,68,68,0.3)",
+                            cursor: "pointer"
+                          }}
+                          onClick={() => rejectContainmentAction(incident.id)}
+                        >
+                          Reject Action
+                        </button>
+                        <button
+                          disabled={!authorized}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "4px",
+                            background: "rgba(139,92,246,0.2)",
+                            color: "#fff",
+                            border: "1px solid rgba(139,92,246,0.3)",
+                            cursor: "pointer"
+                          }}
+                          onClick={() => requestContainmentReview(incident.id)}
+                        >
+                          Request Review
+                        </button>
+                      </>
+                    )}
+                    {/* Legacy compatibility - old L2 containment request */}
+                    {incident.status === "containment_pending_approval" && authorized && (
+                      <>
+                        <button
+                          disabled={!authorized}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "4px",
+                            background: "var(--success)",
+                            color: "#fff",
+                            cursor: "pointer"
+                          }}
+                          onClick={() => approveContainmentRequest(incident.id)}
+                        >
+                          Approve (Send to IR)
+                        </button>
+                        <button
+                          disabled={!authorized}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "4px",
+                            background: "rgba(239,68,68,0.2)",
+                            color: "#fff",
+                            border: "1px solid rgba(239,68,68,0.3)",
+                            cursor: "pointer"
+                          }}
+                          onClick={() => rejectContainmentRequest(incident.id)}
+                        >
+                          Reject (Return to L2)
+                        </button>
+                      </>
+                    )}
+                    {incident.status === "containment_completed" && authorized && (
+                      <>
+                        <button
+                          disabled={!authorized}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "4px",
+                            background: "var(--secondary)",
+                            color: "#fff",
+                            cursor: "pointer"
+                          }}
+                          onClick={() => assignToSOC(incident.id, "soc_l2")}
+                        >
+                          Reassign Incident
+                        </button>
+                        <button
+                          disabled={!authorized}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "4px",
+                            background: "var(--success)",
+                            color: "#fff",
+                            cursor: "pointer"
+                          }}
+                          onClick={() => {
+                            const reason = prompt("Reason for closing incident (required):");
+                            if (!reason || reason.trim().length < 3) { alert("A reason is required."); return; }
+                            updateDoc(doc(db, "issues", incident.id), {
+                              status: "resolved",
+                              visibleTo: ["soc_l2", "soc_manager", "ir"],
+                              resolvedBy: auth.currentUser?.uid,
+                              resolvedAt: serverTimestamp(),
+                              updatedAt: serverTimestamp()
+                            });
+                          }}
+                        >
+                          Close Incident
+                        </button>
+                        <button
+                          disabled={!authorized}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: "4px",
+                            background: "rgba(139,92,246,0.2)",
+                            color: "#fff",
+                            border: "1px solid rgba(139,92,246,0.3)",
+                            cursor: "pointer"
+                          }}
+                          onClick={() => convertToThreatHunt(incident.id)}
+                        >
+                          Convert to Threat Hunt
+                        </button>
+                      </>
+                    )}
+                    {incident.status === "containment_executed" && (
+                      <span style={{ color: "#aaa", fontSize: "12px", padding: "6px 12px" }}>
+                        ✅ Containment executed
+                      </span>
+                    )}
+                  </div>
                 </div>
-                <div style={{ color: "#aaa", fontSize: "12px", marginBottom: "8px" }}>
-                  <div>Severity: {incident.severity || "Unknown"}</div>
-                  <div>Requested by: {incident.escalationRequestedBy || "Unknown"}</div>
-                  <div>Requested at: {incident.escalationRequestedAt?.toDate?.()?.toLocaleString() || "Unknown"}</div>
-                </div>
-                <div style={{ display: "flex", gap: "8px" }}>
-                  <button
-                    onClick={() => approveEscalation(incident.id)}
-                    style={{
-                      padding: "6px 12px",
-                      borderRadius: "4px",
-                      background: "#4ade80",
-                      color: "#fff",
-                      border: "none",
-                      cursor: "pointer"
-                    }}
-                  >
-                    ✅ Approve Escalation
-                  </button>
-                  <button
-                    onClick={() => denyEscalation(incident.id)}
-                    style={{
-                      padding: "6px 12px",
-                      borderRadius: "4px",
-                      background: "#ef4444",
-                      color: "#fff",
-                      border: "none",
-                      cursor: "pointer"
-                    }}
-                  >
-                    ❌ Deny Escalation
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

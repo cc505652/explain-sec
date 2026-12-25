@@ -112,7 +112,7 @@ function AppContent() {
         )}
 
         {/* SOC ANALYST CONSOLE - For all operational roles */}
-        {(normalizeRole(role) === "analyst" || normalizeRole(role) === "incident_response" || normalizeRole(role) === "threat_hunter" || normalizeRole(role) === "soc_l1" || normalizeRole(role) === "soc_l2") && (
+        {["soc_l1", "soc_l2", "ir", "threat_hunter"].includes(normalizeRole(role)) && (
           <AnalystDashboard />
         )}
 

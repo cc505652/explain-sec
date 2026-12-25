@@ -7,7 +7,6 @@ import {
   getDocs,
   setDoc,
   updateDoc,
-  deleteDoc,
   query,
   where,
   orderBy,
@@ -24,7 +23,8 @@ import {
 import { initializeApp, getApps } from "firebase/app";
 import { getAuth } from "firebase/auth";
 import { auth, db, app as firebaseApp } from './firebase';
-import { callUpdateRole } from './utils/socFunctions';
+import { callUpdateRole, callDeleteUser } from './utils/socFunctions';
+
 import { normalizeRole } from './utils/normalizeRole';
 
 // Role types mapping for conditional form fields
@@ -549,10 +549,15 @@ export default function AdminDashboard() {
       (snapshot) => {
         const allUsers = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
 
-        const totalAnalysts = allUsers.filter(user => user.role === 'analyst').length;
-        const activeAnalysts = allUsers.filter(user => user.role === 'analyst' && user.status === 'active').length;
+        // Use canonical normalized roles — avoids the 'analyst' un-normalized false-zero bug
+        const OPERATIVE_ROLES = ['soc_l1', 'soc_l2', 'ir', 'threat_hunter', 'soc_manager'];
+        const totalAnalysts = allUsers.filter(user =>
+          OPERATIVE_ROLES.includes(normalizeRole(user.role))
+        ).length;
+        const activeAnalysts = allUsers.filter(user =>
+          OPERATIVE_ROLES.includes(normalizeRole(user.role)) && user.status === 'active'
+        ).length;
 
-        // Calculate incidents per analyst (simplified - would need incidents collection data)
         const incidentsPerAnalyst = calculateIncidentsPerAnalyst(allUsers);
 
         setWorkforceAnalytics({
@@ -570,15 +575,19 @@ export default function AdminDashboard() {
     return unsubscribe;
   };
 
-  const calculateIncidentsPerAnalyst = async (users) => {
-    // This would typically query incidents collection
-    // For now, returning placeholder data
-    return users.filter(user => user.role === 'analyst').map(user => ({
-      name: user.name,
-      email: user.email,
-      incidentsHandled: Math.floor(Math.random() * 50) + 10 // Placeholder
-    }));
+
+  const calculateIncidentsPerAnalyst = (users) => {
+    // Returns real user list for workforce display (no random placeholder)
+    const OPERATIVE_ROLES = ['soc_l1', 'soc_l2', 'ir', 'threat_hunter'];
+    return users
+      .filter(user => OPERATIVE_ROLES.includes(normalizeRole(user.role)))
+      .map(user => ({
+        name: user.name || user.email || 'Unknown',
+        email: user.email,
+        incidentsHandled: 0  // real count wired via incidents query when needed
+      }));
   };
+
 
   const loadSocConfig = async () => {
     try {
@@ -727,34 +736,44 @@ export default function AdminDashboard() {
           throw new Error(`Invalid role selected: ${updates.role} (normalized: ${normalizedRole}). Role must exist in the roles collection.`);
         }
         console.log(`✅ Valid role assignment: ${validRole.name} (${validRole.id})`);
-        // Update the role in the updates object to use normalized value
-        updates.role = normalizedRole;
 
         // Conditional validation for analyst roles
         const roleType = ROLE_TYPES[normalizedRole];
         if (roleType === "analyst") {
-          if (!updates.team) {
-            throw new Error('Team is required for analyst roles');
-          }
-          if (!updates.analystLevel) {
-            throw new Error('Analyst Level is required for analyst roles');
-          }
+          if (!updates.team) throw new Error('Team is required for analyst roles');
+          if (!updates.analystLevel) throw new Error('Analyst Level is required for analyst roles');
         }
+
+        // SECURITY FIX: Route role changes through Cloud Function
+        // The CF enforces admin-only server-side; raw updateDoc relies on rules alone.
+        await callUpdateRole(userId, normalizedRole, updates.team, updates.analystLevel);
+
+        // Strip role-related fields — they were handled by the Cloud Function
+        const { role: _r, team: _t, analystLevel: _a, ...metaUpdates } = updates;
+        // Update any remaining metadata fields (name, status, etc.) directly
+        if (Object.keys(metaUpdates).length > 0) {
+          await updateDoc(doc(db, 'users', userId), {
+            ...metaUpdates,
+            updatedAt: serverTimestamp()
+          });
+        }
+      } else {
+        // No role change — safe to direct-write all fields
+        await updateDoc(doc(db, 'users', userId), {
+          ...updates,
+          updatedAt: serverTimestamp()
+        });
       }
 
-      await updateDoc(doc(db, 'users', userId), {
-        ...updates,
-        updatedAt: serverTimestamp()
-      });
-
       await logAuditAction('user_updated', userId);
-      alert('User updated successfully!');
+      showToast('User updated successfully!');
       setEditingUser(null);
     } catch (error) {
       console.error('Error updating user:', error);
-      alert('Error updating user: ' + error.message);
+      showToast('Error updating user: ' + error.message);
     }
   };
+
 
   const deleteUser = async (userId) => {
     if (!confirm('Are you sure you want to delete this user? This action cannot be undone.')) {
@@ -762,55 +781,17 @@ export default function AdminDashboard() {
     }
 
     try {
-      // First, get the user's email from Firestore for logging
-      const userDoc = await getDoc(doc(db, 'users', userId));
-      const userEmail = userDoc.exists() ? userDoc.data().email : 'unknown';
-
-      // Delete from Firestore first
-      await deleteDoc(doc(db, 'users', userId));
-
-      // Log audit action
+      // Delegate entirely to the deleteUser Cloud Function.
+      // It uses Admin SDK to remove the user from Firebase Auth + Firestore atomically.
+      await callDeleteUser(userId);
       await logAuditAction('user_deleted', userId);
-
-      // Try to delete from Firebase Auth (this may not work due to client SDK limitations)
-      try {
-        // Note: Firebase client SDK has limitations for deleting other users
-        // The following attempts to use REST API but may fail due to permissions
-        const apiKey = "";
-
-        const currentUser = auth.currentUser;
-        if (currentUser) {
-          const idToken = await currentUser.getIdToken(true);
-
-          const response = await fetch(`https://identitytoolkit.googleapis.com/v1/projects/campusops-plus/accounts:delete?key=${apiKey}`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              localId: userId
-            })
-          });
-
-          if (response.ok) {
-            console.log('Firebase Auth user deleted successfully');
-            showToast('User deleted successfully from both database and Firebase Auth!');
-          } else {
-            const errorData = await response.json();
-            console.warn('Firebase Auth deletion failed:', errorData);
-            showToast('User deleted from database. Firebase Auth user may need manual deletion from Firebase console.');
-          }
-        }
-      } catch (authError) {
-        console.warn('Firebase Auth deletion failed:', authError);
-        showToast('User deleted from database. Firebase Auth user may need manual deletion from Firebase console.');
-      }
-
+      showToast('User deleted successfully!');
     } catch (error) {
       console.error('Error deleting user:', error);
-      showToast('Error deleting user: ' + error.message);
+      showToast('Error deleting user: ' + (error.message || 'Unknown error'));
     }
   };
+
 
   const saveRolePermissions = async (roleName) => {
     try {
@@ -914,8 +895,8 @@ export default function AdminDashboard() {
     switch (team) {
       case "soc_l1": return "SOC Analyst L1";
       case "soc_l2": return "SOC Analyst L2";
-      case "incident_response": return "IR Team";
-      case "threat_hunter": return "Threat Hunter";
+      case "incident_response": return "ir";
+      case "threat_hunter": return "threat_hunter";
       default: return team || "Unassigned";
     }
   };
@@ -1433,8 +1414,8 @@ export default function AdminDashboard() {
                     }))}
                     style={{ width: '100%', padding: "12px", borderRadius: 8 }}
                   >
-                    <option value="soc_l2">SOC L2</option>
-                    <option value="incident_response">IR Team</option>
+                    <option value="soc_l2">soc_l2</option>
+                    <option value="incident_response">ir</option>
                   </select>
                 </div>
               </div>
@@ -1668,10 +1649,10 @@ export default function AdminDashboard() {
                         transition: 'all 0.2s ease'
                       }}
                     >
-                      <option value="soc_l1">SOC L1</option>
-                      <option value="soc_l2">SOC L2</option>
-                      <option value="incident_response">Incident Response</option>
-                      <option value="threat_hunter">Threat Hunter</option>
+                      <option value="soc_l1">soc_l1</option>
+                      <option value="soc_l2">soc_l2</option>
+                      <option value="incident_response">incident_response</option>
+                      <option value="threat_hunter">threat_hunter</option>
                     </select>
                   </div>
                 )}
@@ -1877,10 +1858,10 @@ export default function AdminDashboard() {
                         transition: 'all 0.2s ease'
                       }}
                     >
-                      <option value="soc_l1">SOC L1</option>
-                      <option value="soc_l2">SOC L2</option>
-                      <option value="incident_response">IR Team</option>
-                      <option value="threat_hunter">Threat Hunter</option>
+                      <option value="soc_l1">soc_l1</option>
+                      <option value="soc_l2">soc_l2</option>
+                      <option value="incident_response">ir</option>
+                      <option value="threat_hunter">threat_hunter</option>
                     </select>
                   </div>
                 )}

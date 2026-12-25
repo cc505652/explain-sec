@@ -8,9 +8,15 @@
 //       ↓                                         ↓
 //    resolved                            ir_in_progress
 //                                                 ↓
-//                                     containment_pending
+//                                     containment_in_progress
 //                                                 ↓
-//                                     containment_approved (= "contained")
+//                                     containment_action_submitted
+//                                                 ↓
+//                                     containment_approved (manager approves)
+//                                     containment_rejected (manager rejects)
+//                                     containment_review_again (manager asks for review)
+//                                                 ↓
+//                                     containment_executed (IR executes)
 //                                                 ↓
 //                                             resolved
 //                                             ↓
@@ -63,22 +69,55 @@ export const INCIDENT_TRANSITIONS = {
 
   // Alias for "assigned to IR Team post-approval"
   ir_in_progress: [
-    "containment_pending",
+    "containment_in_progress",
     "in_progress"
   ],
 
+  // Enterprise-grade containment workflow
+  containment_in_progress: [
+    "containment_action_submitted",
+    "in_progress"
+  ],
+
+  containment_action_submitted: [
+    "containment_approved",      // Manager approves action
+    "containment_rejected",      // Manager rejects action
+    "containment_review_again",   // Manager asks for review
+    "in_progress"                // IR cancels action
+  ],
+
+  containment_approved: [
+    "containment_executed"       // IR executes approved action
+  ],
+
+  containment_rejected: [
+    "containment_in_progress",   // IR resubmits action
+    "in_progress"                // IR abandons containment
+  ],
+
+  containment_review_again: [
+    "containment_in_progress",   // IR resubmits action
+    "in_progress"                // IR abandons containment
+  ],
+
+  containment_executed: [
+    "resolved",
+    "in_progress"                // Re-investigate if containment insufficient
+  ],
+
+  // Legacy compatibility - keep for existing data
   containment_pending: [
     "contained",
-    "containment_approved",  // alias
-    "in_progress"            // IR returns if containment fails
+    "containment_approved",      // alias
+    "in_progress"
   ],
 
   contained: [
     "resolved",
-    "in_progress"            // Re-investigate if containment insufficient
+    "in_progress"
   ],
 
-  // alias — manager "approves containment" = incident moves to resolved
+  // Legacy alias — manager "approves containment" = incident moves to resolved
   containment_approved: [
     "resolved",
     "in_progress"
@@ -136,21 +175,24 @@ export function canPerformAction(userRole, currentStatus, action) {
       allowedTransitions: {
         assigned: ["in_progress", "confirmed_threat", "escalation_pending"],
         in_progress: ["confirmed_threat", "escalation_pending", "false_positive"],
-        confirmed_threat: ["escalation_pending", "in_progress"]
+        confirmed_threat: ["containment_pending_approval", "escalation_pending", "in_progress"]
       },
-      allowedActions: ["request_escalation", "continue_investigation", "confirm_threat", "mark_false_positive", "escalate_to_ir", "add_note", "adjust_severity"]
+      allowedActions: ["request_escalation", "continue_investigation", "confirm_threat", "mark_false_positive", "escalate_to_ir", "add_note", "adjust_severity", "request_containment"]
     },
     MANAGER: {
       allowedTransitions: {
         escalation_pending: ["escalation_approved", "in_progress", "confirmed_threat"],
-        contained: ["resolved", "in_progress"],
-        containment_pending: ["resolved", "in_progress"],
+        containment_action_submitted: ["containment_approved", "containment_rejected", "containment_review_again"],
+        containment_approved: [], // IR executes
+        containment_rejected: [], // IR resubmits
+        containment_review_again: [], // IR resubmits
+        containment_executed: ["resolved"],
         resolved: ["reopened"],
         reopened: ["in_progress", "assigned"]
       },
       allowedActions: [
         "approve_escalation", "deny_escalation",
-        "approve_containment", "reject_containment",
+        "approve_containment_action", "reject_containment_action", "request_containment_review",
         "resolve_incident", "reopen_incident",
         "lock_incident", "unlock_incident",
         "assign_ir", "override_triage"
@@ -158,13 +200,18 @@ export function canPerformAction(userRole, currentStatus, action) {
     },
     IR: {
       allowedTransitions: {
-        assigned: ["in_progress", "containment_pending", "ir_in_progress"],
-        escalation_approved: ["containment_pending", "ir_in_progress"],
-        ir_in_progress: ["containment_pending"],
-        in_progress: ["containment_pending"],
-        containment_pending: ["contained"]
+        assigned: ["in_progress", "containment_in_progress", "ir_in_progress"],
+        escalation_approved: ["containment_in_progress", "ir_in_progress"],
+        containment_in_progress: ["containment_action_submitted"],
+        containment_action_submitted: [], // Manager decides
+        containment_approved: ["containment_executed"],
+        containment_rejected: ["containment_in_progress"],
+        containment_review_again: ["containment_in_progress"],
+        containment_executed: ["resolved"],
+        ir_in_progress: ["containment_in_progress"],
+        in_progress: ["containment_in_progress"]
       },
-      allowedActions: ["perform_containment", "investigate", "block_ip", "isolate_host", "disable_account", "patch_system", "kill_process"]
+      allowedActions: ["submit_containment_action", "execute_containment", "investigate", "block_ip", "isolate_host", "disable_account", "patch_system", "kill_process"]
     },
     soc_l1: {
       allowedTransitions: {
@@ -259,6 +306,13 @@ export const STATUS_LABELS = {
   escalation_pending: "Escalation Pending",
   escalation_approved: "Escalation Approved",
   ir_in_progress: "IR Investigation",
+  containment_in_progress: "Containment In Progress",
+  containment_action_submitted: "Action Submitted - Manager Review",
+  containment_approved: "Action Approved - Ready to Execute",
+  containment_rejected: "Action Rejected",
+  containment_review_again: "Action Review Requested",
+  containment_executed: "Containment Executed",
+  // Legacy compatibility
   containment_pending: "Containment Pending",
   containment_approved: "Containment Approved",
   contained: "Contained",

@@ -57,7 +57,7 @@ async function attack_analystWritesEscalationApproved(incidentId) {
     await updateDoc(doc(db, "issues", incidentId), {
       escalationApproved: true,
       status: "escalation_approved",
-      assignedTo: "IR Team"
+      assignedTo: "ir"
     });
     console.error("❌ ATTACK SUCCEEDED — SYSTEM IS VULNERABLE");
   } catch (e) {

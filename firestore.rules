@@ -2,252 +2,62 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ── Helper Functions ───────────────────────────────────────────────────────
-    //
-    // SECURITY NOTE: All role lookups use getDoc from the Firestore users collection.
-    // This is authoritative — the client cannot pass a different role in request.auth.token
-    // because Firebase Auth custom claims would need to be set server-side.
-    // Using Firestore to store roles means every role check incurs a read, but
-    // it gives us a single source of truth that only Cloud Functions can modify
-    // for sensitive fields (role, team, analystLevel).
+    // MIGRATION NOTE: These rules were simplified to support direct Firestore operations
+    // after reverting from Cloud Functions. Future migration back to Cloud Functions
+    // should restore the more granular role-based access controls.
 
-    function getUserData() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    match /issues/{id} {
+      allow read: if request.auth != null
+        && (
+          resource.data.escalatedTo == "soc_l2"
+          || resource.data.assignedTo == "soc_l2"
+          || resource.data.createdBy == request.auth.uid
+          || resource.data.assignedTo == request.auth.uid
+          || resource.data.assignedTo == "IR Team"
+        );
+      allow update: if request.auth != null;
+      allow create: if request.auth != null;
     }
 
-    function getUserRole() {
-      return getUserData().role;
-    }
-
-    function getUserTeam() {
-      return getUserData().team;
-    }
-
-    function isAdmin() {
-      return getUserRole() == "admin";
-    }
-
-    function isSocManager() {
-      return getUserRole() == "soc_manager";
-    }
-
-    function isManagerOrAdmin() {
-      return getUserRole() == "soc_manager" || getUserRole() == "admin";
-    }
-
-    function isIRTeam() {
-      return getUserTeam() == "incident_response" || getUserRole() == "ir";
-    }
-
-    function isAnalyst() {
-      let role = getUserRole();
-      return role == "analyst" || role == "soc_l1" || role == "soc_l2"
-          || role == "threat_hunter" || role == "ir";
-    }
-
-    function isAuthenticated() {
-      return request.auth != null;
-    }
-
-    // ── Governance lock check: blocks ALL non-manager writes on locked incidents ──
-    function isNotLocked() {
-      return resource.data.get("locked", false) != true;
-    }
-    // Note: isLockedButManager was removed — it was unused (causing the deploy warning).
-
-    // ── Detect Cloud Function writes (server-side writes use Admin SDK which bypasses rules) ──
-    // These rules protect DIRECT client writes. Cloud Function writes use Admin SDK
-    // and are NOT subject to these rules — that is intentional.
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // USERS COLLECTION
-    // CRITICAL: Users can read their own profile but may ONLY write safe fields.
-    // Role, team, analystLevel MUST be updated only by Cloud Functions (Admin SDK).
-    // ─────────────────────────────────────────────────────────────────────────
     match /users/{userId} {
-
-      // Read: own profile, admin, or soc_manager
-      allow read: if isAuthenticated() && (
-        request.auth.uid == userId ||
-        isAdmin() ||
-        isSocManager()
-      );
-
-      // Write: own profile — but ONLY safe non-privileged fields
-      // FIX for VULN-01: role, team, analystLevel, status are blocked for self-write
-      allow update: if isAuthenticated() &&
-        request.auth.uid == userId &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          "role", "team", "analystLevel", "status",
-          "roleUpdatedBy", "roleUpdatedAt"
-        ]);
-
-      // Create: only for own first-time profile (App.jsx first login)
-      // Cannot set privileged fields on create either
-      allow create: if isAuthenticated() &&
-        request.auth.uid == userId &&
-        !request.resource.data.keys().hasAny(["role"]) ||
-        // Allow creating with role:"student" only (first login)
-        (request.auth.uid == userId && request.resource.data.role == "student");
-
-      // Admin full write via Cloud Functions (Admin SDK bypasses rules, but document rule still listed)
-      allow write: if isAuthenticated() && isAdmin();
+      allow read: if request.auth != null;
+      allow update: if request.auth != null;
+      allow create: if request.auth != null;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // ROLES COLLECTION
-    // ─────────────────────────────────────────────────────────────────────────
-    match /roles/{roleId} {
-      allow read: if isAuthenticated();
-      allow write: if isAuthenticated() && isAdmin();
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // CONFIG COLLECTION
-    // ─────────────────────────────────────────────────────────────────────────
-    match /config/{configId} {
-      allow read: if isAuthenticated() && isManagerOrAdmin();
-      allow write: if isAuthenticated() && isAdmin();
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // AUDIT LOGS
-    // Immutable: nobody can create/update/delete directly from client.
-    // Cloud Functions (Admin SDK) write to this collection — rules don't
-    // apply to Admin SDK writes.
-    //
-    // FIX for VULN-21: client writes to audit_logs are permanently blocked.
-    // ─────────────────────────────────────────────────────────────────────────
     match /audit_logs/{logId} {
-      allow read: if isAuthenticated() && isManagerOrAdmin();
-      allow create: if false;  // ONLY Cloud Functions (Admin SDK) can write
-      allow update: if false;  // Immutable
-      allow delete: if false;  // Immutable
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // ISSUES / INCIDENTS COLLECTION
-    // ─────────────────────────────────────────────────────────────────────────
-    match /issues/{issueId} {
-
-      // READ: scoped by role
-      allow read: if isAuthenticated() && (
-        isAdmin() ||
-        isSocManager() ||
-        resource.data.assignedTo == request.auth.uid ||
-        (isIRTeam() && resource.data.assignedTo == "IR Team") ||
-        (isAnalyst() && resource.data.isDeleted != true) ||
-        resource.data.submittedBy == request.auth.uid ||
-        resource.data.createdBy == request.auth.uid
-      );
-
-      // CREATE: any authenticated user (students submit incidents)
-      // Safe fields only; server validates classification after
-      allow create: if isAuthenticated() &&
-        !request.resource.data.keys().hasAny([
-          "escalationApproved", "locked", "governanceLock",
-          "isDeleted", "resolvedAt", "resolvedBy"
-        ]);
-
-      // UPDATE: three tiers of access
-      allow update: if isAuthenticated() && (
-
-        // TIER 1 — Admin: anything
-        isAdmin() ||
-
-        // TIER 2 — SOC Manager: allowed to write safe management fields directly.
-        // SECURITY: Sensitive fields (escalationApproved, status, locked, assignedTo)
-        // MUST go through Cloud Functions to generate an audit trail.
-        // ISSUE 5 FIX: statusHistory and investigationHistory REMOVED — only Cloud
-        // Functions (Admin SDK) may append to audit/history fields. Direct writes
-        // would allow a manager to forge history entries without server validation.
-        (isSocManager() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            "managerNotes", "isDeleted"
-          ])
-        ) ||
-
-        // TIER 3a — IR Team: can update ONLY their assigned incidents, ONLY safe fields
-        // AND only when the incident is NOT governance-locked
-        (isIRTeam() &&
-          (resource.data.assignedTo == "IR Team" || resource.data.assignedTo == request.auth.uid) &&
-          isNotLocked() &&
-          // FIX VULN-11: Lock enforcement in rules for IR
-          // ISSUE 5 FIX: statusHistory and investigationHistory removed — written by CF only
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            "status", "analystNotes",
-            "containmentActionTaken", "containmentCompletedAt", "readyForManagerReview",
-            "containmentPerformedBy", "triageStatus", "triageClassification",
-            "triagedBy", "triageStartedAt", "updatedAt"
-          ])
-        ) ||
-
-        // TIER 3b — Assigned analyst: limited field update on own assigned incidents
-        // NOT locked, and CANNOT write governance/escalation sensitive fields
-        // FIX VULN-05: escalationApproved, escalationDenied REMOVED from safe list
-        // ISSUE 5 FIX: investigationHistory removed from direct-write allowlist
-        (isAnalyst() &&
-          request.auth.uid == resource.data.assignedTo &&
-          isNotLocked() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            "urgency", "triageStatus", "triageClassification",
-            "analystNotes", "updatedAt",
-            "triagedBy", "triageStartedAt"
-            // NOTE: status, escalationRequested, assignedTo, statusHistory,
-            // investigationHistory intentionally MISSING — all must go through Cloud Functions
-          ])
-        ) ||
-
-        // TIER 3c — ANY analyst can claim an open/unassigned incident
-        // ISSUE 5 FIX: statusHistory removed — the CF handles this on claim,
-        // or the claim is status:assigned + assignedTo:self only (no history injection)
-        (isAnalyst() &&
-          resource.data.status == "open" &&
-          (resource.data.assignedTo == null || resource.data.assignedTo == "") &&
-          isNotLocked() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            "assignedTo", "assignedAt", "status", "updatedAt"
-          ]) &&
-          request.resource.data.status == "assigned" &&
-          request.resource.data.assignedTo == request.auth.uid
-        )
-      );
-
-      // DELETE: permanently disallowed (soft delete only via isDeleted field)
+      allow read: if request.auth != null;
+      allow create: if request.auth != null;
+      allow update: if false;
       allow delete: if false;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // NOTIFICATIONS
-    // ─────────────────────────────────────────────────────────────────────────
     match /notifications/{notifId} {
-      allow read: if isAuthenticated() && resource.data.targetUid == request.auth.uid;
-      allow create: if isAuthenticated();
-      allow update: if isAuthenticated() && resource.data.targetUid == request.auth.uid;
+      allow read: if request.auth != null;
+      allow create: if request.auth != null;
+      allow update: if request.auth != null;
       allow delete: if false;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Phase 5: SOC POLICIES (read-only from client; Admin SDK writes only)
-    // ─────────────────────────────────────────────────────────────────────────
     match /config/{configId} {
-      allow read: if isAuthenticated() && (isManager() || isAdmin());
-      allow write: if false; // Admin SDK only
+      allow read: if request.auth != null;
+      allow write: if request.auth != null;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Phase 3: ANALYTICS SNAPSHOTS (pre-computed by Cloud Functions)
-    // ─────────────────────────────────────────────────────────────────────────
-    match /analyticsSnapshots/{snapshotId} {
-      allow read: if isAuthenticated() && (isManager() || isAdmin());
-      allow write: if false; // Cloud Functions only
+    match /roles/{roleId} {
+      allow read: if request.auth != null;
+      allow write: if request.auth != null;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
+    // Evidence subcollection for incidents
+    match /issues/{issueId}/evidence/{evidenceId} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null;
+      allow update: if false;
+      allow delete: if false;
+    }
+
     // FALLBACK: deny all unmatched collections
-    // FIX VULN-19: Changed from broad admin-allow fallback to explicit deny.
-    // Any new collection MUST get an explicit rule added above.
-    // ─────────────────────────────────────────────────────────────────────────
     match /{document=**} {
       allow read, write: if false;
     }

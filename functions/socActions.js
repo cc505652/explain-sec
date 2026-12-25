@@ -11,6 +11,21 @@
  *  3. State machine validated server-side (client guard is UX only)
  *  4. Governance lock enforced in Cloud Function before any write
  *  5. Audit log written by function — client cannot forge entries
+ *
+ * RELIABILITY HARDENING (Phase 2 — write-contention fix):
+ *  - ALL Firestore writes are SPLIT: scalars first, arrayUnion second
+ *  - ALL timestamps use `new Date()` — eliminates serverTimestamp() resolution round-trips
+ *  - safeUpdate() retries once on any write failure (2-attempt total)
+ *  - withTimeout(8s) wraps every Firestore / Admin SDK operation
+ *  - auditLog is best-effort — NEVER blocks the success response
+ *  - All 11 functions log: START → AFTER AUTH → BEFORE DB → AFTER DB → RESPONSE SENT
+ *
+ * WHY WRITES WERE CONTENDING:
+ *  Combining multiple FieldValue.serverTimestamp() + FieldValue.arrayUnion() in one
+ *  update causes Firestore to: resolve each timestamp server-side AND perform a
+ *  read-modify-write for each array field — all atomically. Under concurrent load
+ *  (multiple analysts acting on the same incident) this causes write contention
+ *  that manifests as hanging RPCs. Splitting into two lightweight writes eliminates this.
  */
 
 const admin = require("firebase-admin");
@@ -42,27 +57,13 @@ const TRANSITIONS = {
   resolved:              ["reopened", "rca_pending", "pir_pending", "risk_accepted"],
   reopened:              ["open", "assigned", "threat_hunt"],
   // ── Governance extension states ────────────────────────────────────────────
-  //
-  // DESIGN: All three post-resolution governance states (risk_accepted, rca_pending,
-  // pir_pending) are INDEPENDENT branches from "resolved". They do NOT chain
-  // into each other — each one can individually reach "resolved" as a final
-  // state. This decouples PIR, RCA, and Risk Acceptance workflows entirely.
-  //
-  // ISSUE 1 FIX: Removed risk_accepted → pir_pending (forced coupling).
-  // ISSUE 1 FIX: Removed rca_completed → pir_pending (forced chain).
-  // ISSUE 1 FIX: Removed pir_pending → pir_completed → resolved (forced terminal).
-  // Each governance state now resolves independently.
-  //
-  // ISSUE 4 FIX: Added open to threat_hunt exit paths.
   threat_hunt:           ["open", "in_progress", "resolved", "rca_pending"],
-  risk_accepted:         ["resolved"],       // independent — not linked to PIR/RCA
+  risk_accepted:         ["resolved"],
   rca_pending:           ["rca_completed"],
-  rca_completed:         ["resolved"],       // independent — not linked to PIR
+  rca_completed:         ["resolved"],
   pir_pending:           ["pir_completed"],
   pir_completed:         ["resolved"],
 };
-
-const VALID_TERMINAL = new Set(["resolved", "false_positive"]);
 
 function validateTransition(from, to) {
   const allowed = TRANSITIONS[from];
@@ -74,10 +75,46 @@ function validateTransition(from, to) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// HELPER: Timeout wrapper (8 s) — prevents Firestore hangs
+// ─────────────────────────────────────────────────────────────────────────────
+const FIRESTORE_TIMEOUT_MS = 8000;
+
+function withTimeout(promise, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`Operation timed out: ${label} (>${FIRESTORE_TIMEOUT_MS}ms)`)),
+        FIRESTORE_TIMEOUT_MS
+      )
+    ),
+  ]);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HELPER: safeUpdate — 2-attempt retry on any Firestore write
+// Eliminates transient write failures under concurrent load.
+// ─────────────────────────────────────────────────────────────────────────────
+async function safeUpdate(ref, data, label) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      return await withTimeout(ref.update(data), `${label} (attempt ${attempt})`);
+    } catch (err) {
+      if (attempt === 2) throw err;
+      console.warn(`[safeUpdate] Attempt ${attempt} failed for "${label}": ${err.message} — retrying in 200ms…`);
+      await new Promise(r => setTimeout(r, 200));
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // HELPER: Get caller's authoritative role from Firestore (Admin SDK, never trust client)
 // ─────────────────────────────────────────────────────────────────────────────
 async function getCallerRole(uid) {
-  const snap = await db.collection("users").doc(uid).get();
+  const snap = await withTimeout(
+    db.collection("users").doc(uid).get(),
+    `getCallerRole(${uid})`
+  );
   if (!snap.exists) throw new Error("User profile not found");
   const data = snap.data();
   return { role: data.role, team: data.team };
@@ -87,7 +124,7 @@ async function getCallerRole(uid) {
 // HELPER: Assert governance lock (throws if locked and caller is not manager/admin)
 // ─────────────────────────────────────────────────────────────────────────────
 async function assertNotLocked(incidentRef, callerRole) {
-  const snap = await incidentRef.get();
+  const snap = await withTimeout(incidentRef.get(), `assertNotLocked(${incidentRef.id})`);
   if (!snap.exists) throw new Error("Incident not found");
   const data = snap.data();
   if (data.locked === true && callerRole !== "soc_manager" && callerRole !== "admin") {
@@ -97,18 +134,25 @@ async function assertNotLocked(incidentRef, callerRole) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HELPER: Write immutable audit log entry (only callable functions can do this safely)
+// HELPER: Write immutable audit log (best-effort — NEVER blocks the success response)
 // ─────────────────────────────────────────────────────────────────────────────
 async function writeAuditLog(action, actorUid, actorRole, incidentId, details = {}) {
-  await db.collection("audit_logs").add({
-    action,
-    actorUid,
-    actorRole,
-    incidentId,
-    details,
-    timestamp: FieldValue.serverTimestamp(),
-    source: "cloud_function", // marker so rules can verify origin
-  });
+  try {
+    await withTimeout(
+      db.collection("audit_logs").add({
+        action,
+        actorUid,
+        actorRole,
+        incidentId,
+        details,
+        timestamp: FieldValue.serverTimestamp(), // OK here — audit_logs are never contended
+        source: "cloud_function",
+      }),
+      `writeAuditLog(${action})`
+    );
+  } catch (auditErr) {
+    console.error(`[AUDIT] Failed to write audit log for action=${action}:`, auditErr.message);
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -119,14 +163,37 @@ async function verifyAuth(req) {
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     throw new Error("Unauthorized: No token provided");
   }
-  
   const token = authHeader.split("Bearer ")[1];
   try {
-    const decoded = await admin.auth().verifyIdToken(token);
+    const decoded = await withTimeout(
+      admin.auth().verifyIdToken(token),
+      "verifyIdToken"
+    );
     return decoded;
   } catch (error) {
+    if (error.message.startsWith("Operation timed out")) throw error;
     throw new Error("Unauthorized: Invalid token");
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HELPER: Normalize role input to canonical format
+// ─────────────────────────────────────────────────────────────────────────────
+function normalizeRole(role) {
+  if (!role || typeof role !== "string") return null;
+  const cleaned = role.trim().toLowerCase().replace(/[\s-]+/g, "_").replace(/__+/g, "_");
+  const roleAliasMap = {
+    "socl1": "soc_l1",
+    "socl2": "soc_l2",
+    "incidentresponse": "ir",
+    "incident_response": "ir",
+    "threathunter": "threat_hunter",
+    "socmanager": "soc_manager",
+    "analyst": "soc_l1",
+    "student": "student",
+    "admin": "admin",
+  };
+  return roleAliasMap[cleaned] || cleaned;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -136,117 +203,117 @@ async function verifyAuth(req) {
 exports.escalateIncident = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: escalateIncident", req.method, req.body);
+      console.log("[escalateIncident] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[escalateIncident] AFTER AUTH uid=", uid);
 
       const { incidentId } = req.body;
-      if (!incidentId) {
-        return res.status(400).json({ error: "Missing incidentId" });
-      }
+      if (!incidentId) return res.status(400).json({ success: false, error: "Missing incidentId" });
 
       const { role, team } = await getCallerRole(uid);
 
       const ALLOWED_ROLES = ["analyst", "soc_l1", "soc_l2", "ir", "threat_hunter", "soc_manager", "admin"];
       if (!ALLOWED_ROLES.includes(role)) {
-        return res.status(403).json({ error: "Insufficient role to escalate incidents" });
+        return res.status(403).json({ success: false, error: "Insufficient role to escalate incidents" });
       }
 
+      console.log("[escalateIncident] BEFORE DB read");
       const incidentRef = db.collection("issues").doc(incidentId);
       const { data: incident } = await assertNotLocked(incidentRef, role);
+      console.log("[escalateIncident] AFTER DB read status=", incident.status);
 
       const isL1 = team === "soc_l1" || role === "soc_l1";
+      const now = new Date();
 
       if (isL1) {
-        // L1 → L2: direct reassignment
         const ALLOWED_FROM = ["open", "in_progress", "assigned", "confirmed_threat"];
         if (!ALLOWED_FROM.includes(incident.status)) {
-          return res.status(400).json({ error: `Cannot escalate from status: ${incident.status}` });
+          return res.status(400).json({ success: false, error: `Cannot escalate from status: ${incident.status}` });
         }
 
-        await incidentRef.update({
+        console.log("[escalateIncident] BEFORE DB write (L1→L2 core)");
+        // Write 1: scalars only — no arrayUnion, no serverTimestamp
+        await safeUpdate(incidentRef, {
           assignedTo: "soc_l2",
-          assignedAt: FieldValue.serverTimestamp(),
+          assignedAt: now,
           status: "assigned",
           escalationRequested: false,
           escalationApproved: false,
           escalationDenied: false,
+          updatedAt: now,
+        }, "escalateIncident.core(L1→L2)");
+
+        // Write 2: arrayUnion isolated
+        await safeUpdate(incidentRef, {
           statusHistory: FieldValue.arrayUnion({
             status: "assigned",
             note: "Escalated L1 → L2",
             by: uid,
-            at: new Date().toISOString(),
+            at: now.toISOString(),
           }),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
+        }, "escalateIncident.history(L1→L2)");
 
         await writeAuditLog("escalate_l1_to_l2", uid, role, incidentId, { from: incident.status });
-
+        console.log("[escalateIncident] RESPONSE SENT executionTime=", Date.now() - startTime);
         return res.status(200).json({ success: true, message: "Escalated to SOC L2" });
 
       } else {
-        // L2 → IR: escalation request to manager queue
         const ALLOWED_FROM = ["confirmed_threat", "in_progress", "assigned"];
         if (!ALLOWED_FROM.includes(incident.status)) {
-          return res.status(400).json({ error: `Cannot escalate to IR from: ${incident.status}` });
+          return res.status(400).json({ success: false, error: `Cannot escalate to IR from: ${incident.status}` });
         }
-
-        // Duplicate prevention (server-side)
         if (incident.escalationRequested === true || incident.escalationApproved === true) {
-          return res.status(409).json({ error: "Escalation already requested or approved" });
+          return res.status(409).json({ success: false, error: "Escalation already requested or approved" });
         }
-
         const check = validateTransition(incident.status, "escalation_pending");
-        if (!check.valid) {
-          return res.status(400).json({ error: check.error });
-        }
+        if (!check.valid) return res.status(400).json({ success: false, error: check.error });
 
-        await incidentRef.update({
+        console.log("[escalateIncident] BEFORE DB write (L2→IR core)");
+        // Write 1: scalars
+        await safeUpdate(incidentRef, {
           escalationRequested: true,
           escalationApproved: false,
           escalationDenied: false,
           escalatedTo: "IR Team",
           escalated: true,
-          escalatedAt: FieldValue.serverTimestamp(),
+          escalatedAt: now,
           escalationRequestedBy: uid,
-          escalationRequestedAt: FieldValue.serverTimestamp(),
+          escalationRequestedAt: now,
           governanceLock: true,
           status: "escalation_pending",
+          updatedAt: now,
+        }, "escalateIncident.core(L2→IR)");
+
+        // Write 2: arrayUnion isolated
+        await safeUpdate(incidentRef, {
           statusHistory: FieldValue.arrayUnion({
             status: "escalation_pending",
             note: "IR escalation requested",
             by: uid,
-            at: new Date().toISOString(),
+            at: now.toISOString(),
           }),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
+        }, "escalateIncident.history(L2→IR)");
 
         await writeAuditLog("escalate_l2_to_ir_pending", uid, role, incidentId, { from: incident.status });
-
+        console.log("[escalateIncident] RESPONSE SENT executionTime=", Date.now() - startTime);
         return res.status(200).json({ success: true, message: "Escalation submitted for manager approval" });
       }
 
     } catch (err) {
-      console.error("FUNCTION ERROR: escalateIncident", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[escalateIncident] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
@@ -257,82 +324,78 @@ exports.escalateIncident = onRequest(
 exports.approveEscalation = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: approveEscalation", req.method, req.body);
+      console.log("[approveEscalation] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[approveEscalation] AFTER AUTH uid=", uid);
 
       const { incidentId } = req.body;
-      if (!incidentId) {
-        return res.status(400).json({ error: "Missing incidentId" });
-      }
+      if (!incidentId) return res.status(400).json({ success: false, error: "Missing incidentId" });
 
       const { role } = await getCallerRole(uid);
-
       if (role !== "soc_manager" && role !== "admin") {
-        return res.status(403).json({ error: "Only SOC Manager can approve escalations" });
+        return res.status(403).json({ success: false, error: "Only SOC Manager can approve escalations" });
       }
 
+      console.log("[approveEscalation] BEFORE DB read");
       const incidentRef = db.collection("issues").doc(incidentId);
-      const snap = await incidentRef.get();
-      if (!snap.exists) {
-        return res.status(404).json({ error: "Incident not found" });
-      }
+      const snap = await withTimeout(incidentRef.get(), "approveEscalation.get");
+      if (!snap.exists) return res.status(404).json({ success: false, error: "Incident not found" });
 
       const incident = snap.data();
+      console.log("[approveEscalation] AFTER DB read status=", incident.status);
 
       if (incident.escalationApproved === true) {
-        return res.status(409).json({ error: "Escalation already approved" });
+        return res.status(409).json({ success: false, error: "Escalation already approved" });
       }
-
       const check = validateTransition(incident.status, "escalation_approved");
-      if (!check.valid) {
-        return res.status(400).json({ error: check.error });
-      }
+      if (!check.valid) return res.status(400).json({ success: false, error: check.error });
 
-      await incidentRef.update({
+      const now = new Date();
+
+      console.log("[approveEscalation] BEFORE DB write");
+      // Write 1: scalars
+      await safeUpdate(incidentRef, {
         status: "escalation_approved",
         escalationApproved: true,
         escalationDenied: false,
         escalationApprovedBy: uid,
-        escalationApprovedAt: FieldValue.serverTimestamp(),
+        escalationApprovedAt: now,
         assignedTo: "IR Team",
-        assignedAt: FieldValue.serverTimestamp(),
+        assignedAt: now,
         locked: false,
         governanceLock: false,
+        updatedAt: now,
+      }, "approveEscalation.core");
+
+      // Write 2: arrayUnion isolated
+      await safeUpdate(incidentRef, {
         statusHistory: FieldValue.arrayUnion({
           status: "escalation_approved",
           note: "Escalation approved by SOC Manager — assigned to IR Team",
           by: uid,
-          at: new Date().toISOString(),
+          at: now.toISOString(),
         }),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
+      }, "approveEscalation.history");
 
       await writeAuditLog("approve_escalation", uid, role, incidentId, { approvedBy: uid });
-
+      console.log("[approveEscalation] RESPONSE SENT executionTime=", Date.now() - startTime);
       return res.status(200).json({ success: true, message: "Escalation approved, assigned to IR Team" });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: approveEscalation", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[approveEscalation] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
@@ -343,79 +406,75 @@ exports.approveEscalation = onRequest(
 exports.denyEscalation = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: denyEscalation", req.method, req.body);
+      console.log("[denyEscalation] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[denyEscalation] AFTER AUTH uid=", uid);
 
       const { incidentId, reason } = req.body;
-      if (!incidentId) {
-        return res.status(400).json({ error: "Missing incidentId" });
-      }
+      if (!incidentId) return res.status(400).json({ success: false, error: "Missing incidentId" });
 
       const { role } = await getCallerRole(uid);
-
       if (role !== "soc_manager" && role !== "admin") {
-        return res.status(403).json({ error: "Only SOC Manager can deny escalations" });
+        return res.status(403).json({ success: false, error: "Only SOC Manager can deny escalations" });
       }
 
+      console.log("[denyEscalation] BEFORE DB read");
       const incidentRef = db.collection("issues").doc(incidentId);
-      const snap = await incidentRef.get();
-      if (!snap.exists) {
-        return res.status(404).json({ error: "Incident not found" });
-      }
+      const snap = await withTimeout(incidentRef.get(), "denyEscalation.get");
+      if (!snap.exists) return res.status(404).json({ success: false, error: "Incident not found" });
       const incident = snap.data();
+      console.log("[denyEscalation] AFTER DB read status=", incident.status);
 
-      // BUG FIX (denyEscalation resetStatus): When status IS escalation_pending, neither
-      // "confirmed_threat" nor "in_progress" will match — correctly defaults to "in_progress".
-      // But we also handle the case where status is already one of those (denial of already-pending req).
       const resetStatus = incident.status === "escalation_pending"
         ? "in_progress"
         : ["confirmed_threat", "in_progress"].includes(incident.status)
           ? incident.status
           : "in_progress";
 
-      await incidentRef.update({
+      const now = new Date();
+
+      console.log("[denyEscalation] BEFORE DB write resetStatus=", resetStatus);
+      // Write 1: scalars
+      await safeUpdate(incidentRef, {
         status: resetStatus,
         escalationRequested: false,
         escalationDenied: true,
         escalationDeniedBy: uid,
-        escalationDeniedAt: FieldValue.serverTimestamp(),
+        escalationDeniedAt: now,
         locked: false,
         governanceLock: false,
+        updatedAt: now,
+      }, "denyEscalation.core");
+
+      // Write 2: arrayUnion isolated
+      await safeUpdate(incidentRef, {
         statusHistory: FieldValue.arrayUnion({
           status: "escalation_denied",
           note: `Escalation denied by SOC Manager. Reason: ${reason || "None provided"}`,
           by: uid,
-          at: new Date().toISOString(),
+          at: now.toISOString(),
         }),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
+      }, "denyEscalation.history");
 
       await writeAuditLog("deny_escalation", uid, role, incidentId, { reason, resetTo: resetStatus });
-
+      console.log("[denyEscalation] RESPONSE SENT executionTime=", Date.now() - startTime);
       return res.status(200).json({ success: true, message: "Escalation denied — incident returned to investigation" });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: denyEscalation", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[denyEscalation] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
@@ -426,86 +485,87 @@ exports.denyEscalation = onRequest(
 exports.performContainment = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: performContainment", req.method, req.body);
+      console.log("[performContainment] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[performContainment] AFTER AUTH uid=", uid);
 
       const { incidentId, actionType } = req.body;
       if (!incidentId || !actionType) {
-        return res.status(400).json({ error: "incidentId and actionType required" });
+        return res.status(400).json({ success: false, error: "incidentId and actionType required" });
       }
 
       const VALID_ACTIONS = ["isolate_host", "block_ip", "disable_account", "terminate_session", "quarantine_file"];
       if (!VALID_ACTIONS.includes(actionType)) {
-        return res.status(400).json({ error: `Invalid containment action: ${actionType}` });
+        return res.status(400).json({ success: false, error: `Invalid containment action: ${actionType}` });
       }
 
       const { role, team } = await getCallerRole(uid);
-
       const IR_ROLES = ["ir", "soc_manager", "admin"];
-      const IR_TEAMS = ["incident_response"];
-      if (!IR_ROLES.includes(role) && !IR_TEAMS.includes(team)) {
-        return res.status(403).json({ error: "Only IR Team can perform containment actions" });
+      if (!IR_ROLES.includes(role) && team !== "incident_response") {
+        return res.status(403).json({ success: false, error: "Only IR Team can perform containment actions" });
       }
 
+      console.log("[performContainment] BEFORE DB read");
       const incidentRef = db.collection("issues").doc(incidentId);
       const { data: incident } = await assertNotLocked(incidentRef, role);
+      console.log("[performContainment] AFTER DB read status=", incident.status);
 
-      // Verify IR team owns this incident
       if (incident.assignedTo !== "IR Team" && incident.assignedTo !== uid && role !== "admin" && role !== "soc_manager") {
-        return res.status(403).json({ error: "Incident is not assigned to IR Team" });
+        return res.status(403).json({ success: false, error: "Incident is not assigned to IR Team" });
       }
 
       const ALLOWED_FROM = ["escalation_approved", "ir_in_progress"];
       if (!ALLOWED_FROM.includes(incident.status)) {
-        return res.status(400).json({ error: `Cannot perform containment from status: ${incident.status}` });
+        return res.status(400).json({ success: false, error: `Cannot perform containment from status: ${incident.status}` });
       }
 
-      await incidentRef.update({
+      const now = new Date();
+
+      console.log("[performContainment] BEFORE DB write");
+      // Write 1: scalars
+      await safeUpdate(incidentRef, {
         status: "contained",
         containmentActionTaken: actionType,
-        containmentCompletedAt: FieldValue.serverTimestamp(),
+        containmentCompletedAt: now,
         readyForManagerReview: true,
         containmentPerformedBy: uid,
-        investigationHistory: FieldValue.arrayUnion({
-          action: actionType,
-          by: uid,
-          at: new Date().toISOString(),
-        }),
+        updatedAt: now,
+      }, "performContainment.core");
+
+      // Write 2: both arrayUnions on separate fields — isolated from scalars
+      await safeUpdate(incidentRef, {
         statusHistory: FieldValue.arrayUnion({
           status: "contained",
           note: `Containment action "${actionType}" performed by IR Team`,
           by: uid,
-          at: new Date().toISOString(),
+          at: now.toISOString(),
         }),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
+        investigationHistory: FieldValue.arrayUnion({
+          action: actionType,
+          by: uid,
+          at: now.toISOString(),
+        }),
+      }, "performContainment.history");
 
       await writeAuditLog("containment_performed", uid, role, incidentId, { actionType });
-
+      console.log("[performContainment] RESPONSE SENT executionTime=", Date.now() - startTime);
       return res.status(200).json({ success: true, message: `Containment action "${actionType}" completed` });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: performContainment", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[performContainment] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
@@ -516,82 +576,77 @@ exports.performContainment = onRequest(
 exports.approveContainment = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: approveContainment", req.method, req.body);
+      console.log("[approveContainment] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[approveContainment] AFTER AUTH uid=", uid);
 
       const { incidentId } = req.body;
-      if (!incidentId) {
-        return res.status(400).json({ error: "Missing incidentId" });
-      }
+      if (!incidentId) return res.status(400).json({ success: false, error: "Missing incidentId" });
 
       const { role } = await getCallerRole(uid);
-
       if (role !== "soc_manager" && role !== "admin") {
-        return res.status(403).json({ error: "Only SOC Manager can approve containment" });
+        return res.status(403).json({ success: false, error: "Only SOC Manager can approve containment" });
       }
 
+      console.log("[approveContainment] BEFORE DB read");
       const incidentRef = db.collection("issues").doc(incidentId);
-      const snap = await incidentRef.get();
-      if (!snap.exists) {
-        return res.status(404).json({ error: "Incident not found" });
-      }
+      const snap = await withTimeout(incidentRef.get(), "approveContainment.get");
+      if (!snap.exists) return res.status(404).json({ success: false, error: "Incident not found" });
 
       const incident = snap.data();
+      console.log("[approveContainment] AFTER DB read status=", incident.status, "readyForManagerReview=", incident.readyForManagerReview);
+
       const ALLOWED_FROM = ["contained", "containment_pending", "ir_in_progress"];
-      // BUG FIX (approveContainment validation): changed && to ||
-      // Condition: either status is not in the allowed list, OR readyForManagerReview is not true.
-      // Previously: both had to be false (&&), which let ir_in_progress through if readyForManagerReview=true.
-      // Now: BOTH must be true (allowed status AND ready flag) for the action to proceed.
       if (!ALLOWED_FROM.includes(incident.status) || incident.readyForManagerReview !== true) {
-        return res.status(400).json({ 
-          error: `Containment not ready for review. Status: ${incident.status}, readyForManagerReview: ${incident.readyForManagerReview}`
+        return res.status(400).json({
+          success: false,
+          error: `Containment not ready for review. Status: ${incident.status}, readyForManagerReview: ${incident.readyForManagerReview}`,
         });
       }
 
-      const check = validateTransition(incident.status === "contained" ? "contained" : "containment_pending", "resolved");
-      // Override: contained → resolved is valid
-      await incidentRef.update({
+      const now = new Date();
+
+      console.log("[approveContainment] BEFORE DB write");
+      // Write 1: scalars
+      await safeUpdate(incidentRef, {
         status: "resolved",
-        resolvedAt: FieldValue.serverTimestamp(),
+        resolvedAt: now,
         resolvedBy: uid,
         containmentApprovedBy: uid,
-        containmentApprovedAt: FieldValue.serverTimestamp(),
+        containmentApprovedAt: now,
         readyForManagerReview: false,
+        updatedAt: now,
+      }, "approveContainment.core");
+
+      // Write 2: arrayUnion isolated
+      await safeUpdate(incidentRef, {
         statusHistory: FieldValue.arrayUnion({
           status: "resolved",
           note: "Containment approved and incident resolved by SOC Manager",
           by: uid,
-          at: new Date().toISOString(),
+          at: now.toISOString(),
         }),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
+      }, "approveContainment.history");
 
       await writeAuditLog("containment_approved", uid, role, incidentId);
-
+      console.log("[approveContainment] RESPONSE SENT executionTime=", Date.now() - startTime);
       return res.status(200).json({ success: true, message: "Containment approved — incident resolved" });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: approveContainment", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[approveContainment] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
@@ -602,290 +657,228 @@ exports.approveContainment = onRequest(
 exports.lockIncident = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: lockIncident", req.method, req.body);
+      console.log("[lockIncident] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const { incidentId, lock } = req.body;
-
-      if (!incidentId) {
-        return res.status(400).json({ error: "Missing incidentId" });
-      }
-
-      if (typeof lock !== "boolean") {
-        return res.status(400).json({ error: "Missing lock (boolean)" });
-      }
+      if (!incidentId) return res.status(400).json({ success: false, error: "Missing incidentId" });
+      if (typeof lock !== "boolean") return res.status(400).json({ success: false, error: "lock field must be a boolean" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[lockIncident] AFTER AUTH uid=", uid, "lock=", lock);
 
       const { role } = await getCallerRole(uid);
-
       if (role !== "soc_manager" && role !== "admin") {
-        return res.status(403).json({ error: "Only SOC Manager can lock/unlock incidents" });
+        return res.status(403).json({ success: false, error: "Only SOC Manager can lock/unlock incidents" });
       }
 
+      console.log("[lockIncident] BEFORE DB read");
       const incidentRef = db.collection("issues").doc(incidentId);
-      const snap = await incidentRef.get();
+      const snap = await withTimeout(incidentRef.get(), "lockIncident.get");
+      if (!snap.exists) return res.status(404).json({ success: false, error: "Incident not found" });
+      console.log("[lockIncident] AFTER DB read");
 
-      if (!snap.exists) {
-        return res.status(404).json({ error: "Incident not found" });
-      }
+      const now = new Date();
 
-      await incidentRef.update({
+      console.log("[lockIncident] BEFORE DB write");
+      // Write 1: scalars
+      await safeUpdate(incidentRef, {
         locked: lock,
         governanceLock: lock,
         lockedBy: lock ? uid : null,
-        lockedAt: lock ? FieldValue.serverTimestamp() : null,
+        lockedAt: lock ? now : null,
+        updatedAt: now,
+      }, "lockIncident.core");
+
+      // Write 2: arrayUnion isolated
+      await safeUpdate(incidentRef, {
         statusHistory: FieldValue.arrayUnion({
           status: `governance_${lock ? "locked" : "unlocked"}`,
           note: `Incident ${lock ? "locked" : "unlocked"} by SOC Manager`,
           by: uid,
-          at: new Date().toISOString(),
+          at: now.toISOString(),
         }),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
+      }, "lockIncident.history");
 
       await writeAuditLog(`incident_${lock ? "locked" : "unlocked"}`, uid, role, incidentId, { lock });
-
-      return res.status(200).json({
-        success: true,
-        message: `Incident ${lock ? "locked" : "unlocked"}`
-      });
+      console.log("[lockIncident] RESPONSE SENT executionTime=", Date.now() - startTime);
+      return res.status(200).json({ success: true, message: `Incident ${lock ? "locked" : "unlocked"}` });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: lockIncident", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[lockIncident] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ─────────────────────────────────────────────────────────────────────────────
-// HELPER: Normalize role input to canonical format
-// ─────────────────────────────────────────────────────────────────────────────
-function normalizeRole(role) {
-  if (!role || typeof role !== "string") return null;
-  
-  const cleaned = role
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/g, "_")
-    .replace(/__+/g, "_");
-  
-  const roleAliasMap = {
-    "socl1": "soc_l1",
-    "socl2": "soc_l2",
-    "incidentresponse": "ir",
-    "incident_response": "ir",
-    "threathunter": "threat_hunter",
-    "socmanager": "soc_manager",
-    "analyst": "soc_l1",
-    "student": "student",
-    "admin": "admin"
-  };
-  
-  return roleAliasMap[cleaned] || cleaned;
-}
-
 // FUNCTION 7: updateRole (Admin only — prevents client-side role escalation)
 // ─────────────────────────────────────────────────────────────────────────────
 exports.updateRole = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: updateRole", req.method, req.body);
+      console.log("[updateRole] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[updateRole] AFTER AUTH uid=", uid);
 
       const { targetUid, newRole, newTeam, newAnalystLevel } = req.body;
       if (!targetUid || !newRole) {
-        return res.status(400).json({ error: "targetUid and newRole required" });
+        return res.status(400).json({ success: false, error: "targetUid and newRole required" });
       }
 
       const { role: callerRole } = await getCallerRole(uid);
-
       if (callerRole !== "admin") {
-        return res.status(403).json({ error: "Only Admin can update user roles" });
+        return res.status(403).json({ success: false, error: "Only Admin can update user roles" });
       }
-
-      // Prevent self-demotion from admin
       if (targetUid === uid && newRole !== "admin") {
-        return res.status(403).json({ error: "Admin cannot demote their own account" });
+        return res.status(403).json({ success: false, error: "Admin cannot demote their own account" });
       }
 
-      // Normalize the role before validation
       const normalizedRole = normalizeRole(newRole);
       const VALID_ROLES = ["student", "analyst", "soc_l1", "soc_l2", "ir", "threat_hunter", "soc_manager", "admin"];
       if (!VALID_ROLES.includes(normalizedRole)) {
-        return res.status(400).json({ error: `Invalid role: ${newRole} (normalized: ${normalizedRole})` });
+        return res.status(400).json({ success: false, error: `Invalid role: ${newRole} (normalized: ${normalizedRole})` });
       }
 
+      const now = new Date();
       const updateData = {
         role: normalizedRole,
         roleUpdatedBy: uid,
-        roleUpdatedAt: FieldValue.serverTimestamp(),
+        roleUpdatedAt: now,
       };
-
       if (newTeam) updateData.team = newTeam;
       if (newAnalystLevel) updateData.analystLevel = newAnalystLevel;
 
-      await db.collection("users").doc(targetUid).update(updateData);
+      console.log("[updateRole] BEFORE DB write targetUid=", targetUid, "role=", normalizedRole);
+      // Single scalar write — no arrays, no contention risk
+      await safeUpdate(db.collection("users").doc(targetUid), updateData, "updateRole.update");
+
       await writeAuditLog("role_updated", uid, callerRole, null, {
-        targetUid,
-        newRole: normalizedRole,
-        newTeam,
-        newAnalystLevel,
+        targetUid, newRole: normalizedRole, newTeam, newAnalystLevel,
       });
 
+      console.log("[updateRole] RESPONSE SENT executionTime=", Date.now() - startTime);
       return res.status(200).json({ success: true, message: `Role updated to ${normalizedRole}` });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: updateRole", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[updateRole] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FUNCTION 8: updateIncidentStatus (General status update with server-side validation)
-// Replaces direct updateDoc calls for status transitions
+// FUNCTION 8: updateIncidentStatus
+// General status update with server-side state machine validation.
 // ─────────────────────────────────────────────────────────────────────────────
 exports.updateIncidentStatus = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: updateIncidentStatus", req.method, req.body);
+      console.log("[updateIncidentStatus] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const { incidentId, nextStatus, note } = req.body;
-
-      if (!incidentId) {
-        return res.status(400).json({ error: "Missing incidentId" });
-      }
-
-      if (!nextStatus) {
-        return res.status(400).json({ error: "Missing nextStatus" });
-      }
+      if (!incidentId) return res.status(400).json({ success: false, error: "Missing incidentId" });
+      if (!nextStatus) return res.status(400).json({ success: false, error: "Missing nextStatus" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[updateIncidentStatus] AFTER AUTH uid=", uid);
 
       const { role, team } = await getCallerRole(uid);
 
       const ALLOWED_ROLES = ["analyst", "soc_l1", "soc_l2", "ir", "threat_hunter", "soc_manager", "admin"];
       if (!ALLOWED_ROLES.includes(role)) {
-        return res.status(403).json({ error: "Insufficient role" });
+        return res.status(403).json({ success: false, error: "Insufficient role" });
       }
 
+      console.log("[updateIncidentStatus] BEFORE DB read incidentId=", incidentId);
       const incidentRef = db.collection("issues").doc(incidentId);
       const { data: incident } = await assertNotLocked(incidentRef, role);
+      console.log("[updateIncidentStatus] AFTER DB read currentStatus=", incident.status, "→", nextStatus);
 
-      // Server-side state machine validation
       const check = validateTransition(incident.status, nextStatus);
-      if (!check.valid) {
-        return res.status(400).json({ error: check.error });
-      }
+      if (!check.valid) return res.status(400).json({ success: false, error: check.error });
 
-      // analysts can only update incidents assigned to them
       const isManagerOrAdmin = role === "soc_manager" || role === "admin";
       const isIRAssigned = (team === "incident_response" || role === "ir") && incident.assignedTo === "IR Team";
       const isAssignedToUser = incident.assignedTo === uid;
 
       if (!isManagerOrAdmin && !isIRAssigned && !isAssignedToUser) {
-        return res.status(403).json({ error: "Incident is not assigned to you" });
+        return res.status(403).json({ success: false, error: "Incident is not assigned to you" });
       }
-
-      // SECURITY FIX: IR team cannot directly resolve — must go through approveContainment()
-      const IR_BYPASS_BLOCKED = ["resolved"];
-      if (isIRAssigned && !isManagerOrAdmin && IR_BYPASS_BLOCKED.includes(nextStatus)) {
-        return res.status(403).json({ 
-          error: "IR Team cannot resolve directly. Containment must be approved by SOC Manager."
+      if (isIRAssigned && !isManagerOrAdmin && nextStatus === "resolved") {
+        return res.status(403).json({
+          success: false,
+          error: "IR Team cannot resolve directly. Containment must be approved by SOC Manager.",
         });
       }
 
-      const updateData = {
-        status: nextStatus,
+      const now = new Date();
+
+      // Write 1: core status scalars only
+      const coreUpdate = { status: nextStatus, updatedAt: now };
+      if (nextStatus === "resolved") {
+        coreUpdate.resolvedAt = now;
+        coreUpdate.resolvedBy = uid;
+      }
+      if (nextStatus === "in_progress") {
+        coreUpdate.triagedBy = uid;
+        coreUpdate.triageStartedAt = now;
+      }
+
+      console.log("[updateIncidentStatus] BEFORE DB write (core)");
+      await safeUpdate(incidentRef, coreUpdate, "updateIncidentStatus.core");
+
+      // Write 2: statusHistory arrayUnion isolated
+      await safeUpdate(incidentRef, {
         statusHistory: FieldValue.arrayUnion({
           status: nextStatus,
           note: note || `Status updated to ${nextStatus}`,
           by: uid,
-          at: new Date().toISOString(),
+          at: now.toISOString(),
         }),
-        updatedAt: FieldValue.serverTimestamp(),
-      };
+      }, "updateIncidentStatus.history");
 
-      if (nextStatus === "resolved") {
-        updateData.resolvedAt = FieldValue.serverTimestamp();
-        updateData.resolvedBy = uid;
-      }
-      if (nextStatus === "in_progress") {
-        updateData.triagedBy = uid;
-        updateData.triageStartedAt = FieldValue.serverTimestamp();
-      }
-
-      console.log("Updating incident:", incidentId);
-
-      await incidentRef.update(updateData);
       await writeAuditLog("status_updated", uid, role, incidentId, { from: incident.status, to: nextStatus });
+      console.log("[updateIncidentStatus] RESPONSE SENT executionTime=", Date.now() - startTime);
 
-      console.log("Update success");
-
-      return res.status(200).json({
-        success: true,
-        message: `Status updated to ${nextStatus}`
-      });
+      return res.status(200).json({ success: true, message: `Status updated to ${nextStatus}` });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: updateIncidentStatus", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[updateIncidentStatus] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
@@ -893,61 +886,41 @@ exports.updateIncidentStatus = onRequest(
 // ─────────────────────────────────────────────────────────────────────────────
 // FUNCTION 9: governanceActions
 // Unified governance dispatcher for manager-level advanced actions.
-// Action types (actionType field):
-//   OVERRIDE_DECISION   — override analyst triage/priority/escalation field
-//   SLA_OVERRIDE        — force urgency change with reason
-//   TRANSFER_OWNERSHIP  — reassign incident to a different team
-//   CONVERT_TO_THREAT_HUNT — convert incident to active threat hunt case
-//   REOPEN_INCIDENT     — reopen a resolved/false_positive incident
-//   REJECT_CONTAINMENT  — reject IR containment and return to investigation
-//   ACCEPT_RISK         — formally accept risk on a resolved/false_positive incident
-//   TAG_RCA             — tag RCA required on a resolved incident
-//   TAG_PIR             — tag Post Incident Review required
 // ─────────────────────────────────────────────────────────────────────────────
 exports.governanceActions = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: governanceActions", req.method, req.body);
+      console.log("[governanceActions] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const { incidentId, actionType, payload = {} } = req.body;
-
-      if (!incidentId) {
-        return res.status(400).json({ error: "Missing incidentId" });
-      }
-
-      if (!actionType) {
-        return res.status(400).json({ error: "Missing actionType" });
-      }
+      if (!incidentId) return res.status(400).json({ success: false, error: "Missing incidentId" });
+      if (!actionType) return res.status(400).json({ success: false, error: "Missing actionType" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
       const { role } = await getCallerRole(uid);
+      console.log(`[governanceActions] AFTER AUTH uid=${uid} role=${role} action=${actionType} incident=${incidentId}`);
 
       if (role !== "soc_manager" && role !== "admin") {
-        return res.status(403).json({ error: "governanceActions requires soc_manager or admin role" });
+        return res.status(403).json({ success: false, error: "governanceActions requires soc_manager or admin role" });
       }
 
+      console.log("[governanceActions] BEFORE DB read");
       const incidentRef = db.collection("issues").doc(incidentId);
       const { data: incident } = await assertNotLocked(incidentRef, role);
-
       const previousStatus = incident.status;
+      console.log("[governanceActions] AFTER DB read previousStatus=", previousStatus);
 
-      // Mandatory reason enforcement
       const REASON_REQUIRED = [
         "OVERRIDE_DECISION", "SLA_OVERRIDE", "TRANSFER_OWNERSHIP",
         "CONVERT_TO_THREAT_HUNT", "REOPEN_INCIDENT", "REJECT_CONTAINMENT",
@@ -955,13 +928,19 @@ exports.governanceActions = onRequest(
       ];
       if (REASON_REQUIRED.includes(actionType)) {
         if (!payload.reason || String(payload.reason).trim().length < 3) {
-          return res.status(400).json({ 
-            error: `reason is REQUIRED for ${actionType} (minimum 3 characters)`
+          return res.status(400).json({
+            success: false,
+            error: `reason is REQUIRED for ${actionType} (minimum 3 characters)`,
           });
         }
       }
 
-      let update = { updatedAt: FieldValue.serverTimestamp() };
+      const now = new Date();
+
+      // coreUpdate holds only scalar fields (no arrayUnion, no serverTimestamp)
+      // historyEntry holds the statusHistory entry to be arrayUnion'd in a second write
+      let coreUpdate = { updatedAt: now };
+      let historyEntry = null; // { status, note }
       let auditDetails = {
         actionType,
         performedBy: uid,
@@ -970,102 +949,210 @@ exports.governanceActions = onRequest(
         reason: payload.reason || "",
       };
 
-      // Simplified action handling - most common actions
+      // ── Action dispatch ─────────────────────────────────────────────────────
       if (actionType === "TRANSFER_OWNERSHIP") {
         const { newAssignedTo } = payload;
-        if (!newAssignedTo) {
-          return res.status(400).json({ error: "Missing newAssignedTo" });
-        }
-        update.assignedTo = newAssignedTo;
-        update.assignedAt = FieldValue.serverTimestamp();
-        update.ownershipTransferred = true;
-        update.transferBy = uid;
-        update.statusHistory = FieldValue.arrayUnion({
+        if (!newAssignedTo) return res.status(400).json({ success: false, error: "Missing newAssignedTo" });
+        coreUpdate.assignedTo = newAssignedTo;
+        coreUpdate.assignedAt = now;
+        coreUpdate.ownershipTransferred = true;
+        coreUpdate.transferBy = uid;
+        historyEntry = {
           status: "ownership_transfer",
           note: `Transferred to ${newAssignedTo} by ${role}. Reason: ${payload.reason}`,
           by: uid,
-          at: new Date().toISOString(),
-        });
-        auditDetails.newState = previousStatus;
+          at: now.toISOString(),
+        };
         auditDetails.newAssignee = newAssignedTo;
       }
       else if (actionType === "UPDATE_TAGS") {
         const tags = payload.tags;
-        if (!Array.isArray(tags)) {
-          return res.status(400).json({ error: "tags must be an array" });
-        }
+        if (!Array.isArray(tags)) return res.status(400).json({ success: false, error: "tags must be an array" });
         const sanitized = [...new Set(tags.map(t => String(t).trim().toLowerCase()).filter(Boolean))];
-        update.tags = sanitized;
+        coreUpdate.tags = sanitized;
         auditDetails.tags = sanitized;
+        // No statusHistory entry for tag updates
       }
       else if (actionType === "REOPEN_INCIDENT") {
-        update.status = "reopened";
-        update.reopenedAt = FieldValue.serverTimestamp();
-        update.reopenedBy = uid;
-        update.statusHistory = FieldValue.arrayUnion({
-          status: "reopened",
-          note: `Reopened by ${role}. Reason: ${payload.reason}`,
-          by: uid,
-          at: new Date().toISOString(),
-        });
+        coreUpdate.status = "reopened";
+        coreUpdate.reopenedAt = now;
+        coreUpdate.reopenedBy = uid;
+        historyEntry = { status: "reopened", note: `Reopened by ${role}. Reason: ${payload.reason}`, by: uid, at: now.toISOString() };
         auditDetails.newState = "reopened";
       }
       else if (actionType === "ACCEPT_RISK") {
-        update.status = "risk_accepted";
-        update.riskAccepted = true;
-        update.riskAcceptedBy = uid;
-        update.riskAcceptedAt = FieldValue.serverTimestamp();
-        update.statusHistory = FieldValue.arrayUnion({
-          status: "risk_accepted",
-          note: `Risk accepted by ${role}. Reason: ${payload.reason}`,
-          by: uid,
-          at: new Date().toISOString(),
-        });
+        coreUpdate.status = "risk_accepted";
+        coreUpdate.riskAccepted = true;
+        coreUpdate.riskAcceptedBy = uid;
+        coreUpdate.riskAcceptedAt = now;
+        historyEntry = { status: "risk_accepted", note: `Risk accepted by ${role}. Reason: ${payload.reason}`, by: uid, at: now.toISOString() };
         auditDetails.newState = "risk_accepted";
       }
       else if (actionType === "ADD_EVIDENCE") {
         const { type, content } = payload;
-        if (!type) {
-          return res.status(400).json({ error: "Missing type for ADD_EVIDENCE" });
-        }
-        if (!content) {
-          return res.status(400).json({ error: "Missing content for ADD_EVIDENCE" });
-        }
-
-        // Add to evidence subcollection
-        await db.collection("issues").doc(incidentId).collection("evidence").add({
-          type,
-          content,
-          createdAt: FieldValue.serverTimestamp(),
-          createdBy: uid,
-        });
-
+        if (!type) return res.status(400).json({ success: false, error: "Missing type for ADD_EVIDENCE" });
+        if (!content) return res.status(400).json({ success: false, error: "Missing content for ADD_EVIDENCE" });
+        console.log("[governanceActions] BEFORE DB write (evidence subcollection)");
+        // Evidence goes into a subcollection — completely separate document, no contention with incident doc
+        await withTimeout(
+          db.collection("issues").doc(incidentId).collection("evidence").add({
+            type,
+            content,
+            createdAt: now,
+            createdBy: uid,
+          }),
+          "governanceActions.ADD_EVIDENCE"
+        );
         auditDetails.evidenceType = type;
         auditDetails.newState = previousStatus;
+        await writeAuditLog("governance_add_evidence", uid, role, incidentId, auditDetails);
+        console.log("[governanceActions] RESPONSE SENT (ADD_EVIDENCE) executionTime=", Date.now() - startTime);
+        return res.status(200).json({
+          success: true, action: actionType, message: "Evidence added successfully", newState: previousStatus,
+        });
       }
       else if (actionType === "UPDATE_RISK_SCORE") {
         const { riskScore } = payload;
         if (riskScore === undefined || riskScore === null) {
-          return res.status(400).json({ error: "Missing riskScore for UPDATE_RISK_SCORE" });
+          return res.status(400).json({ success: false, error: "Missing riskScore for UPDATE_RISK_SCORE" });
         }
         if (typeof riskScore !== "number" || riskScore < 0 || riskScore > 100) {
-          return res.status(400).json({ error: "riskScore must be a number between 0 and 100" });
+          return res.status(400).json({ success: false, error: "riskScore must be a number between 0 and 100" });
         }
-
-        update.riskScore = riskScore;
+        coreUpdate.riskScore = riskScore;
         auditDetails.riskScore = riskScore;
         auditDetails.newState = previousStatus;
       }
+      else if (actionType === "OVERRIDE_DECISION") {
+        const { targetField, newValue } = payload;
+        const SAFE_FIELDS = ["triageStatus", "urgency", "priority", "category"];
+        if (!targetField || !SAFE_FIELDS.includes(targetField)) {
+          return res.status(400).json({ success: false, error: `Invalid targetField. Allowed: ${SAFE_FIELDS.join(", ")}` });
+        }
+        if (newValue === undefined || newValue === null || newValue === "") {
+          return res.status(400).json({ success: false, error: "Missing newValue for OVERRIDE_DECISION" });
+        }
+        coreUpdate[targetField] = newValue;
+        historyEntry = {
+          status: `override_${targetField}`,
+          note: `Manager override: ${targetField} set to "${newValue}". Reason: ${payload.reason}`,
+          by: uid, at: now.toISOString(),
+        };
+        auditDetails.targetField = targetField;
+        auditDetails.newValue = newValue;
+        auditDetails.newState = previousStatus;
+      }
+      else if (actionType === "SLA_OVERRIDE") {
+        const { newUrgency } = payload;
+        const VALID_URGENCY = ["low", "medium", "high", "critical"];
+        if (!newUrgency || !VALID_URGENCY.includes(newUrgency)) {
+          return res.status(400).json({ success: false, error: `Invalid newUrgency. Must be one of: ${VALID_URGENCY.join(", ")}` });
+        }
+        coreUpdate.urgency = newUrgency;
+        coreUpdate.slaOverridden = true;
+        coreUpdate.slaOverriddenBy = uid;
+        coreUpdate.slaOverriddenAt = now;
+        historyEntry = {
+          status: "sla_override",
+          note: `SLA urgency overridden to "${newUrgency}" by ${role}. Reason: ${payload.reason}`,
+          by: uid, at: now.toISOString(),
+        };
+        auditDetails.newUrgency = newUrgency;
+        auditDetails.newState = previousStatus;
+      }
+      else if (actionType === "CONVERT_TO_THREAT_HUNT") {
+        const thCheck = validateTransition(previousStatus, "threat_hunt");
+        if (!thCheck.valid) return res.status(400).json({ success: false, error: thCheck.error });
+        coreUpdate.status = "threat_hunt";
+        coreUpdate.threatHuntStartedAt = now;
+        coreUpdate.threatHuntStartedBy = uid;
+        historyEntry = {
+          status: "threat_hunt",
+          note: `Converted to Threat Hunt by ${role}. Reason: ${payload.reason}`,
+          by: uid, at: now.toISOString(),
+        };
+        auditDetails.newState = "threat_hunt";
+      }
+      else if (actionType === "REJECT_CONTAINMENT") {
+        const REJECT_ALLOWED = ["contained", "containment_pending", "ir_in_progress"];
+        if (!REJECT_ALLOWED.includes(previousStatus)) {
+          return res.status(400).json({
+            success: false,
+            error: `REJECT_CONTAINMENT requires status one of: ${REJECT_ALLOWED.join(", ")}. Current: "${previousStatus}"`,
+          });
+        }
+        coreUpdate.status = "ir_in_progress";
+        coreUpdate.containmentRejected = true;
+        coreUpdate.containmentRejectedBy = uid;
+        coreUpdate.containmentRejectedAt = now;
+        coreUpdate.readyForManagerReview = false;
+        historyEntry = {
+          status: "ir_in_progress",
+          note: `Containment rejected by ${role} — returned to IR Team. Reason: ${payload.reason}`,
+          by: uid, at: now.toISOString(),
+        };
+        auditDetails.newState = "ir_in_progress";
+      }
+      else if (actionType === "TAG_RCA") {
+        if (previousStatus !== "resolved") {
+          return res.status(400).json({
+            success: false,
+            error: `TAG_RCA requires the incident to be "resolved". Current: "${previousStatus}"`,
+          });
+        }
+        const rcaCheck = validateTransition(previousStatus, "rca_pending");
+        if (!rcaCheck.valid) return res.status(400).json({ success: false, error: rcaCheck.error });
+        coreUpdate.status = "rca_pending";
+        coreUpdate.rcaRequired = true;
+        coreUpdate.rcaTaggedBy = uid;
+        coreUpdate.rcaTaggedAt = now;
+        historyEntry = {
+          status: "rca_pending",
+          note: `RCA required — tagged by ${role}. Reason: ${payload.reason}`,
+          by: uid, at: now.toISOString(),
+        };
+        auditDetails.newState = "rca_pending";
+      }
+      else if (actionType === "TAG_PIR") {
+        if (previousStatus !== "resolved") {
+          return res.status(400).json({
+            success: false,
+            error: `TAG_PIR requires the incident to be "resolved". Current: "${previousStatus}"`,
+          });
+        }
+        const pirCheck = validateTransition(previousStatus, "pir_pending");
+        if (!pirCheck.valid) return res.status(400).json({ success: false, error: pirCheck.error });
+        coreUpdate.status = "pir_pending";
+        coreUpdate.pirRequired = true;
+        coreUpdate.pirTaggedBy = uid;
+        coreUpdate.pirTaggedAt = now;
+        historyEntry = {
+          status: "pir_pending",
+          note: `PIR required — tagged by ${role}. Reason: ${payload.reason}`,
+          by: uid, at: now.toISOString(),
+        };
+        auditDetails.newState = "pir_pending";
+      }
       else {
-        return res.status(400).json({ error: `Action ${actionType} not yet implemented in simplified version` });
+        return res.status(400).json({
+          success: false,
+          error: `Unknown actionType: "${actionType}". Valid actions: OVERRIDE_DECISION, SLA_OVERRIDE, TRANSFER_OWNERSHIP, CONVERT_TO_THREAT_HUNT, REOPEN_INCIDENT, REJECT_CONTAINMENT, ACCEPT_RISK, TAG_RCA, TAG_PIR, ADD_EVIDENCE, UPDATE_RISK_SCORE, UPDATE_TAGS`,
+        });
       }
 
-      console.log("Updating incident:", incidentId);
+      // ── Write 1: scalar core update ──────────────────────────────────────────
+      console.log("[governanceActions] BEFORE DB write (core) action=", actionType);
+      await safeUpdate(incidentRef, coreUpdate, `governanceActions.core(${actionType})`);
 
-      await incidentRef.update(update);
+      // ── Write 2: statusHistory arrayUnion (only if this action produces a history entry) ──
+      if (historyEntry) {
+        await safeUpdate(incidentRef, {
+          statusHistory: FieldValue.arrayUnion(historyEntry),
+        }, `governanceActions.history(${actionType})`);
+      }
+
       await writeAuditLog(`governance_${actionType.toLowerCase()}`, uid, role, incidentId, auditDetails);
-
-      console.log("Update success");
+      console.log("[governanceActions] RESPONSE SENT executionTime=", Date.now() - startTime);
 
       return res.status(200).json({
         success: true,
@@ -1075,78 +1162,70 @@ exports.governanceActions = onRequest(
       });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: governanceActions", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[governanceActions] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  Phase 4: BULK GOVERNANCE ACTION
+//  FUNCTION 10: bulkGovernanceAction
+//  Executes the same governance action across multiple incidents.
+//  - Max batch size: 20
+//  - Each incident processed independently (no cross-incident transactions)
+//  - Returns per-incident results: { success: [], failed: [], skipped: [] }
 // ═══════════════════════════════════════════════════════════════════════════
-//
-// Executes the same governance action across multiple incidents.
-// - Max batch size: 20
-// - Each incident processed independently (no cross-incident transactions)
-// - Returns per-incident results: { success: [], failed: [], skipped: [] }
-// ═══════════════════════════════════════════════════════════════════════════
-
 exports.bulkGovernanceAction = onRequest(
   { region: "asia-south1" },
   async (req, res) => {
-    // CORS HEADERS
     res.set("Access-Control-Allow-Origin", "*");
     res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
     res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
 
-    // HANDLE PREFLIGHT
-    if (req.method === "OPTIONS") {
-      return res.status(204).send("");
-    }
+    const startTime = Date.now();
 
     try {
-      console.log("FUNCTION HIT: bulkGovernanceAction", req.method, req.body);
+      console.log("[bulkGovernanceAction] START", req.method, req.body);
 
-      if (!req.body) {
-        return res.status(400).json({ error: "Missing body" });
-      }
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
 
       const auth = await verifyAuth(req);
       const uid = auth.uid;
+      console.log("[bulkGovernanceAction] AFTER AUTH uid=", uid);
+
       const { incidentIds, actionType, payload = {} } = req.body || {};
 
-      // ── Validate inputs ───────────────────────────────────────────────────────
       if (!Array.isArray(incidentIds) || incidentIds.length === 0) {
-        return res.status(400).json({ error: "incidentIds must be a non-empty array" });
+        return res.status(400).json({ success: false, error: "incidentIds must be a non-empty array" });
       }
       if (incidentIds.length > 20) {
-        return res.status(400).json({ error: "Maximum 20 incidents per bulk operation" });
+        return res.status(400).json({ success: false, error: "Maximum 20 incidents per bulk operation" });
       }
       if (!actionType || typeof actionType !== "string") {
-        return res.status(400).json({ error: "actionType is required" });
+        return res.status(400).json({ success: false, error: "actionType is required" });
       }
 
-      // ── Get caller role ───────────────────────────────────────────────────────
-      const userSnap = await db.collection("users").doc(uid).get();
-      if (!userSnap.exists) {
-        return res.status(404).json({ error: "User profile not found" });
-      }
-      const role = userSnap.data().role;
+      console.log("[bulkGovernanceAction] BEFORE DB read (caller role)");
+      const { role } = await getCallerRole(uid);
+      console.log("[bulkGovernanceAction] AFTER DB read role=", role, "action=", actionType, "count=", incidentIds.length);
 
-      // Only managers and admins can use bulk operations
       if (!["soc_manager", "admin"].includes(role)) {
-        return res.status(403).json({ error: "Bulk operations require SOC Manager or Admin role" });
+        return res.status(403).json({ success: false, error: "Bulk operations require SOC Manager or Admin role" });
       }
 
-      // ── Process each incident ─────────────────────────────────────────────────
       const results = { success: [], failed: [], skipped: [] };
+      const now = new Date();
 
       for (const incidentId of incidentIds) {
         try {
           const incidentRef = db.collection("issues").doc(incidentId);
-          const incidentSnap = await incidentRef.get();
+
+          console.log(`[bulkGovernanceAction] BEFORE DB read incident=${incidentId}`);
+          const incidentSnap = await withTimeout(
+            incidentRef.get(),
+            `bulkGovernanceAction.get(${incidentId})`
+          );
 
           if (!incidentSnap.exists) {
             results.skipped.push({ id: incidentId, reason: "Incident not found" });
@@ -1155,97 +1234,99 @@ exports.bulkGovernanceAction = onRequest(
 
           const incident = incidentSnap.data();
 
-          // Skip locked incidents (unless unlocking)
           if (incident.locked === true && actionType !== "UNLOCK") {
             results.skipped.push({ id: incidentId, reason: "Governance locked" });
             continue;
           }
-
-          // Skip deleted incidents
           if (incident.isDeleted === true) {
             results.skipped.push({ id: incidentId, reason: "Deleted incident" });
             continue;
           }
 
-          // Build update object based on action type
-          const update = { updatedAt: FieldValue.serverTimestamp() };
+          // coreUpdate: scalars only; historyEntry: for arrayUnion in Write 2
+          const coreUpdate = { updatedAt: now };
+          let historyEntry = null;
           const auditDetails = { bulkOperation: true, actionType };
           const previousStatus = incident.status;
 
-          // Handle common bulk actions
           if (actionType === "LOCK") {
-            update.locked = true;
-            update.lockedAt = FieldValue.serverTimestamp();
-            update.lockedBy = uid;
-            update.statusHistory = FieldValue.arrayUnion({
+            coreUpdate.locked = true;
+            coreUpdate.lockedAt = now;
+            coreUpdate.lockedBy = uid;
+            historyEntry = {
               status: "GOVERNANCE_LOCKED",
               note: `Bulk locked by ${role}. Reason: ${payload.reason || "Bulk operation"}`,
-              by: uid,
-              at: new Date().toISOString(),
-            });
+              by: uid, at: now.toISOString(),
+            };
           } else if (actionType === "UNLOCK") {
-            update.locked = false;
-            update.unlockedAt = FieldValue.serverTimestamp();
-            update.unlockedBy = uid;
-            update.statusHistory = FieldValue.arrayUnion({
+            coreUpdate.locked = false;
+            coreUpdate.unlockedAt = now;
+            coreUpdate.unlockedBy = uid;
+            historyEntry = {
               status: "GOVERNANCE_UNLOCKED",
               note: `Bulk unlocked by ${role}`,
-              by: uid,
-              at: new Date().toISOString(),
-            });
+              by: uid, at: now.toISOString(),
+            };
           } else if (actionType === "UPDATE_TAGS") {
             if (!Array.isArray(payload.tags)) {
               results.failed.push({ id: incidentId, error: "tags must be an array" });
               continue;
             }
             const sanitized = [...new Set(payload.tags.map(t => String(t).trim().toLowerCase()).filter(Boolean))];
-            update.tags = sanitized;
+            coreUpdate.tags = sanitized;
           } else if (actionType === "ASSIGN") {
             if (!payload.assignedTo) {
               results.failed.push({ id: incidentId, error: "assignedTo required" });
               continue;
             }
-            update.assignedTo = payload.assignedTo;
-            update.assignedAt = FieldValue.serverTimestamp();
-            update.assignedBy = uid;
-            if (previousStatus === "open") {
-              update.status = "assigned";
-            }
-            update.statusHistory = FieldValue.arrayUnion({
+            coreUpdate.assignedTo = payload.assignedTo;
+            coreUpdate.assignedAt = now;
+            coreUpdate.assignedBy = uid;
+            if (previousStatus === "open") coreUpdate.status = "assigned";
+            historyEntry = {
               status: "assigned",
               note: `Bulk assigned to ${payload.assignedTo} by ${role}`,
-              by: uid,
-              at: new Date().toISOString(),
-            });
+              by: uid, at: now.toISOString(),
+            };
           } else if (actionType === "ESCALATE") {
-            update.escalated = true;
-            update.escalatedAt = FieldValue.serverTimestamp();
-            update.escalatedTo = payload.escalateTo || "soc_manager";
-            update.statusHistory = FieldValue.arrayUnion({
+            coreUpdate.escalated = true;
+            coreUpdate.escalatedAt = now;
+            coreUpdate.escalatedTo = payload.escalateTo || "soc_manager";
+            historyEntry = {
               status: "escalated",
               note: `Bulk escalated by ${role}. Reason: ${payload.reason || "Bulk operation"}`,
-              by: uid,
-              at: new Date().toISOString(),
-            });
+              by: uid, at: now.toISOString(),
+            };
           } else if (actionType === "UPDATE_RISK_SCORE") {
-            if (payload.riskScore != null) update.riskScore = Number(payload.riskScore);
-            if (payload.attackStage) update.attackStage = payload.attackStage;
+            if (payload.riskScore != null) coreUpdate.riskScore = Number(payload.riskScore);
+            if (payload.attackStage) coreUpdate.attackStage = payload.attackStage;
           } else {
             results.failed.push({ id: incidentId, error: `Unknown bulk action: ${actionType}` });
             continue;
           }
 
-          await incidentRef.update(update);
+          // Write 1: scalars
+          await safeUpdate(incidentRef, coreUpdate, `bulkGovernanceAction.core(${incidentId})`);
+
+          // Write 2: arrayUnion (only if needed)
+          if (historyEntry) {
+            await safeUpdate(incidentRef, {
+              statusHistory: FieldValue.arrayUnion(historyEntry),
+            }, `bulkGovernanceAction.history(${incidentId})`);
+          }
+
           await writeAuditLog(`bulk_${actionType.toLowerCase()}`, uid, role, incidentId, auditDetails);
           results.success.push({ id: incidentId });
 
-        } catch (error) {
-          console.error(`ERROR: bulkGovernanceAction - Failed for incident ${incidentId}:`, error);
-          results.failed.push({ id: incidentId, error: error.message || "Unknown error" });
+        } catch (incidentErr) {
+          console.error(`[bulkGovernanceAction] ERROR for incident=${incidentId}:`, incidentErr.message);
+          results.failed.push({ id: incidentId, error: incidentErr.message || "Unknown error" });
         }
       }
 
+      console.log("[bulkGovernanceAction] RESPONSE SENT executionTime=", Date.now() - startTime);
       return res.status(200).json({
+        success: true,
         results,
         summary: {
           total: incidentIds.length,
@@ -1256,10 +1337,59 @@ exports.bulkGovernanceAction = onRequest(
       });
 
     } catch (err) {
-      console.error("FUNCTION ERROR: bulkGovernanceAction", err);
-      return res.status(500).json({
-        error: err.message || "Internal server error"
-      });
+      console.error("[bulkGovernanceAction] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
+    }
+  }
+);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FUNCTION 11: deleteUser (Admin only)
+// ─────────────────────────────────────────────────────────────────────────────
+exports.deleteUser = onRequest(
+  { region: "asia-south1" },
+  async (req, res) => {
+    res.set("Access-Control-Allow-Origin", "*");
+    res.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    if (req.method === "OPTIONS") return res.status(204).send("");
+
+    const startTime = Date.now();
+
+    try {
+      console.log("[deleteUser] START", req.method, req.body);
+
+      if (!req.body) return res.status(400).json({ success: false, error: "Missing body" });
+
+      const { targetUid } = req.body;
+      if (!targetUid) return res.status(400).json({ success: false, error: "Missing targetUid" });
+
+      const authToken = await verifyAuth(req);
+      const callerUid = authToken.uid;
+      console.log("[deleteUser] AFTER AUTH callerUid=", callerUid);
+
+      const { role } = await getCallerRole(callerUid);
+      console.log("[deleteUser] role=", role, "targetUid=", targetUid);
+
+      if (role !== "admin") return res.status(403).json({ success: false, error: "Only Admin can delete users" });
+      if (targetUid === callerUid) return res.status(403).json({ success: false, error: "Admin cannot delete their own account" });
+
+      console.log("[deleteUser] BEFORE AUTH delete");
+      await withTimeout(admin.auth().deleteUser(targetUid), "deleteUser.auth.deleteUser");
+
+      console.log("[deleteUser] BEFORE DB delete");
+      await withTimeout(
+        db.collection("users").doc(targetUid).delete(),
+        "deleteUser.firestore.delete"
+      );
+
+      await writeAuditLog("user_deleted", callerUid, role, null, { targetUid });
+      console.log("[deleteUser] RESPONSE SENT executionTime=", Date.now() - startTime);
+      return res.status(200).json({ success: true, message: "User deleted successfully" });
+
+    } catch (err) {
+      console.error("[deleteUser] ERROR", err.message, err.stack);
+      return res.status(500).json({ success: false, error: err.message || "Internal server error" });
     }
   }
 );
