@@ -895,8 +895,8 @@ export default function AdminDashboard() {
     switch (team) {
       case "soc_l1": return "SOC Analyst L1";
       case "soc_l2": return "SOC Analyst L2";
-      case "incident_response": return "ir";
-      case "threat_hunter": return "threat_hunter";
+      case "ir": return "Incident Response";
+      case "threat_hunter": return "Threat Hunter";
       default: return team || "Unassigned";
     }
   };
@@ -1415,7 +1415,7 @@ export default function AdminDashboard() {
                     style={{ width: '100%', padding: "12px", borderRadius: 8 }}
                   >
                     <option value="soc_l2">soc_l2</option>
-                    <option value="incident_response">ir</option>
+                    <option value="ir">Incident Response</option>
                   </select>
                 </div>
               </div>
@@ -1651,7 +1651,7 @@ export default function AdminDashboard() {
                     >
                       <option value="soc_l1">soc_l1</option>
                       <option value="soc_l2">soc_l2</option>
-                      <option value="incident_response">incident_response</option>
+                      <option value="ir">Incident Response</option>
                       <option value="threat_hunter">threat_hunter</option>
                     </select>
                   </div>
@@ -1860,7 +1860,7 @@ export default function AdminDashboard() {
                     >
                       <option value="soc_l1">soc_l1</option>
                       <option value="soc_l2">soc_l2</option>
-                      <option value="incident_response">ir</option>
+                      <option value="ir">Incident Response</option>
                       <option value="threat_hunter">threat_hunter</option>
                     </select>
                   </div>

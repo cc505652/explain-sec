@@ -18,7 +18,7 @@ import {
 } from "firebase/firestore";
 import { auth, db } from "./firebase";
 import { onAuthStateChanged } from "firebase/auth";
-import { normalizeRole, isVisibleToRole } from "./utils/roleNormalization";
+import { normalizeRole, isVisibleToRole, getVisibleToForStatus } from "./utils/roleNormalization";
 import { validateTransition } from "./utils/incidentStateGuard";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -193,7 +193,7 @@ function urgencyPill(urg) {
 const STAFF_OPTIONS = [
   { value: "soc_l1", label: "SOC Analyst L1" },
   { value: "soc_l2", label: "SOC Analyst L2" },
-  { value: "incident_response", label: "Incident Response Team" },
+  { value: "ir", label: "Incident Response Team" },
   { value: "threat_hunter", label: "Threat Hunter" },
   { value: "forensics", label: "Digital Forensics" },
   { value: "cloud_security", label: "Cloud Security Team" },
@@ -204,19 +204,19 @@ const STAFF_OPTIONS = [
 function getAnalystDisplayLabel(assignedTo, usersData) {
   // If no assignment, return unassigned
   if (!assignedTo) return "Unassigned";
-  
+
   // Check if we have user data for this UID
   if (usersData && usersData[assignedTo]) {
     const userData = usersData[assignedTo];
-    
+
     // Build display name based on user data
     let displayName = userData.displayName || userData.email || "Unknown User";
-    
+
     // Add role/level information
     if (userData.analystLevel) {
       const levelLabels = {
         "L1": "L1 Analyst",
-        "L2": "L2 Analyst", 
+        "L2": "L2 Analyst",
         "IR": "IR Specialist",
         "TH": "Threat Hunter"
       };
@@ -229,14 +229,14 @@ function getAnalystDisplayLabel(assignedTo, usersData) {
       };
       displayName += ` (${roleLabels[userData.role] || userData.role})`;
     }
-    
+
     return displayName;
   }
-  
+
   // Fallback to staff options if no user data
   const found = STAFF_OPTIONS.find((x) => x.value === assignedTo);
   if (found) return found.label;
-  
+
   // Last resort: show the UID if it's a recognizable format
   if (assignedTo.includes("@")) {
     return assignedTo.split("@")[0]; // Show email prefix
@@ -249,20 +249,20 @@ function generateUserOptions(usersData, currentUserRole) {
   if (!usersData || Object.keys(usersData).length === 0) {
     return STAFF_OPTIONS; // Fallback to old options if no user data
   }
-  
+
   const userOptions = [];
-  
+
   Object.entries(usersData).forEach(([uid, userData]) => {
     // Only show users that can be assigned (not admins unless current user is admin)
-    if (userData.role === 'admin' && currentUserRole !== 'admin') return;
-    
+    if (normalizeRole(userData.role) === 'admin' && normalizeRole(currentUserRole) !== 'admin') return;
+
     let displayName = userData.displayName || userData.email || "Unknown User";
-    
+
     // Add analyst level information
     if (userData.analystLevel) {
       const levelLabels = {
         "L1": "L1 Analyst",
-        "L2": "L2 Analyst", 
+        "L2": "L2 Analyst",
         "IR": "IR Specialist",
         "TH": "Threat Hunter"
       };
@@ -275,23 +275,23 @@ function generateUserOptions(usersData, currentUserRole) {
       };
       displayName += ` (${roleLabels[userData.role] || userData.role})`;
     }
-    
+
     userOptions.push({
       value: uid, // Use actual user UID
       label: displayName,
       level: userData.analystLevel || userData.role || 'unknown'
     });
   });
-  
+
   // Sort by level priority: L2 > L1 > IR > TH > Student > Admin
   const levelPriority = { 'L2': 1, 'L1': 2, 'IR': 3, 'TH': 4, 'analyst': 5, 'student': 6, 'admin': 7 };
-  
+
   userOptions.sort((a, b) => {
     const priorityA = levelPriority[a.level] || 999;
     const priorityB = levelPriority[b.level] || 999;
     return priorityA - priorityB;
   });
-  
+
   return userOptions;
 }
 
@@ -316,11 +316,11 @@ class AnalystDashboardErrorBoundary extends React.Component {
       return (
         <div style={{ padding: 20, textAlign: 'center' }}>
           <h2 style={{ color: 'var(--danger)', marginBottom: 16 }}>🚨 Analyst Dashboard Error</h2>
-          <div style={{ 
-            background: 'rgba(239, 68, 68, 0.1)', 
-            padding: 20, 
-            borderRadius: 8, 
-            marginTop: 20 
+          <div style={{
+            background: 'rgba(239, 68, 68, 0.1)',
+            padding: 20,
+            borderRadius: 8,
+            marginTop: 20
           }}>
             <h3>Something went wrong</h3>
             <p style={{ color: 'var(--text-muted)', marginBottom: 12 }}>
@@ -328,12 +328,12 @@ class AnalystDashboardErrorBoundary extends React.Component {
             </p>
             <details style={{ marginTop: 16 }}>
               <summary style={{ cursor: 'pointer', color: 'var(--primary)' }}>🔍 Technical Details</summary>
-              <pre style={{ 
-                background: 'rgba(0,0,0,0.8)', 
-                color: '#fff', 
-                padding: 12, 
-                borderRadius: 4, 
-                fontSize: 12, 
+              <pre style={{
+                background: 'rgba(0,0,0,0.8)',
+                color: '#fff',
+                padding: 12,
+                borderRadius: 4,
+                fontSize: 12,
                 overflow: 'auto',
                 textAlign: 'left'
               }}>
@@ -341,7 +341,7 @@ class AnalystDashboardErrorBoundary extends React.Component {
                 {this.state.errorInfo && JSON.stringify(this.state.errorInfo, null, 2)}
               </pre>
             </details>
-            <button 
+            <button
               onClick={() => window.location.reload()}
               style={{
                 background: 'var(--primary)',
@@ -377,13 +377,13 @@ export default function AnalystDashboard() {
   const [alerts, setAlerts] = useState([]);
   const [message, setMessage] = useState("");
   const [nowTick, setNowTick] = useState(Date.now());
-  
+
   // 🔹 1 — Add Note State
   const [noteText, setNoteText] = useState("");
-  
+
   // 🔹 1 — Add Toast State
   const [toast, setToast] = useState("");
-  
+
   // ✅ SECURITY HARDENED — performContainment calls Cloud Function (server validates IR role)
   const performContainment = async (issueId, actionType) => {
     try {
@@ -396,24 +396,25 @@ export default function AnalystDashboard() {
     }
   };
 
-  // 🔹 STEP 3 — CAPABILITY FLAGS
-  const canEscalate = analystLevel === "L1" || analystLevel === "L2";
-  const canContain = analystLevel === "IR" || analystLevel === "L2";
-  const canReassign = analystLevel === "L2";
-  const canThreatHunt = analystLevel === "TH";
-  
   // 🔹 3 — Create L1 Permission Boolean (using normalized roles)
   const normalizedRole = normalizeRole(analystTeam);
   const isL1 = normalizedRole === "soc_l1";
   const isL2 = normalizedRole === "soc_l2";
-  // 🔹 STEP 1 — Add IR Role Boolean (using normalized roles)
   const isIR = normalizedRole === "ir";
-  
+  const isManager = normalizedRole === "soc_manager";
+
+  // 🔹 STEP 3 — CAPABILITY FLAGS (using normalized roles)
+  const canEscalate = isL1 || isL2;
+  const canContain = isIR; // Only IR can perform containment actions
+  const canRequestContainment = isL2; // L2 can request containment (sends to Manager)
+  const canReassign = isL2 || isManager;
+  const canThreatHunt = analystLevel === "TH"; // TH is a separate level, not a team
+
   // 🔹 STEP 2 — Add SOC L1 Actions
   const canStartTriage = isL1;
   const canMarkFalsePositive = isL1;
   const canEscalateToL2 = isL1;
-  
+
   useEffect(() => {
     const t = setInterval(() => setNowTick(Date.now()), 60 * 1000);
     return () => clearInterval(t);
@@ -450,10 +451,10 @@ export default function AnalystDashboard() {
       i.assignedTo === auth.currentUser?.uid || // Assigned to current user
       (!i.assignedTo && i.status === "open") // Unassigned open incidents
     ));
-    
+
     active.forEach(issue => {
       const slaDisplay = getSlaDisplay(issue);
-      
+
       // SLA Breach Alerts
       if (slaDisplay.breached) {
         newAlerts.push({
@@ -465,7 +466,7 @@ export default function AnalystDashboard() {
           timestamp: Date.now()
         });
       }
-      
+
       // SLA Approaching Alerts (within 1 hour)
       else if (slaDisplay.remaining && slaDisplay.remaining < (60 * 60 * 1000)) {
         newAlerts.push({
@@ -477,7 +478,7 @@ export default function AnalystDashboard() {
           timestamp: Date.now()
         });
       }
-      
+
       // Delayed Assignment Alerts
       if (issue.status === "open" && getSlaFlag(issue) === "delayed") {
         newAlerts.push({
@@ -489,7 +490,7 @@ export default function AnalystDashboard() {
           timestamp: Date.now()
         });
       }
-      
+
       // Delayed Action Alerts
       if (issue.status === "assigned" && getSlaFlag(issue) === "overdue") {
         newAlerts.push({
@@ -502,7 +503,7 @@ export default function AnalystDashboard() {
         });
       }
     });
-    
+
     // Sort by severity and timestamp
     newAlerts.sort((a, b) => {
       const severityOrder = { critical: 0, warning: 1, info: 2 };
@@ -511,7 +512,7 @@ export default function AnalystDashboard() {
       }
       return b.timestamp - a.timestamp;
     });
-    
+
     return newAlerts.slice(0, 10); // Limit to 10 most recent alerts
   }, [issues, nowTick]);
 
@@ -525,7 +526,7 @@ export default function AnalystDashboard() {
       // AnalystDashboard only READS the profile — never writes role/team fields.
       const userRef = doc(db, "users", user.uid);
       const userSnap = await getDoc(userRef);
-      
+
       if (userSnap.exists()) {
         const data = userSnap.data();
         setAnalystLevel(data.analystLevel || "L1");
@@ -570,18 +571,18 @@ export default function AnalystDashboard() {
 
     const unsubSnap = onSnapshot(q, (snap) => {
       const data = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      
+
       // Normalize role for query
       const normalizedRole = normalizeRole(analystTeam);
       console.log(`🔧 ROLE NORMALIZATION - Raw role: "${analystTeam}" → Normalized: "${normalizedRole}"`);
-      
+
       // Use unified visibility function that checks visibleTo, assignedTo, and escalatedTo
       const filtered = data.filter(i => isVisibleToRole(i, normalizedRole));
-      
+
       console.log(`ROLE: ${normalizedRole}`);
       console.log(`VISIBLE INCIDENTS:`, filtered);
       console.log(` Loaded ${filtered.length} incidents for team: ${normalizedRole}`);
-      
+
       // Debug logs for visibility breakdown
       if (normalizedRole === "ir") {
         console.log(`🔴 IR DEBUG - visibleTo includes "ir":`, data.filter(i => i.visibleTo?.includes("ir")).length);
@@ -609,11 +610,11 @@ export default function AnalystDashboard() {
         const fallbackData = fallbackSnap.docs
           .map((d) => ({ id: d.id, ...d.data() }))
           .filter(i => !i.isDeleted);
-        
+
         // Normalize role for fallback query
         const normalizedRole = normalizeRole(analystTeam);
         console.log(`🔧 FALLBACK ROLE NORMALIZATION - Raw role: "${analystTeam}" → Normalized: "${normalizedRole}"`);
-        
+
         // Use unified visibility function for fallback query
         const filtered = fallbackData.filter(i => isVisibleToRole(i, normalizedRole));
         setIssues(filtered);
@@ -664,13 +665,13 @@ export default function AnalystDashboard() {
     const issueRef = doc(db, "issues", issueId);
     const issueSnap = await getDoc(issueRef);
     const issue = issueSnap.data();
-    
+
     // STEP 4 — Backend guard for resolved incidents
     if (issue.status === "resolved") {
       alert("Incident already resolved. Reopen to continue investigation.");
       return;
     }
-    
+
     if (issue.locked === true) {
       alert("🔒 Governance Lock Active. Action restricted.");
       return;
@@ -701,7 +702,7 @@ export default function AnalystDashboard() {
     const issueRef = doc(db, "issues", issueId);
     const issueSnap = await getDoc(issueRef);
     const issue = issueSnap.data();
-    
+
     if (issue.locked === true) {
       alert("🔒 Governance Lock Active. Action restricted.");
       return;
@@ -724,12 +725,12 @@ export default function AnalystDashboard() {
     const issueRef = doc(db, "issues", issueId);
     const issueSnap = await getDoc(issueRef);
     const issue = issueSnap.data();
-    
+
     if (issue.locked === true) {
       alert("🔒 Governance Lock Active. Action restricted.");
       return;
     }
-    
+
     // For status-changing triage decisions, route through Cloud Function
     if (newStatus === "confirmed_threat" || newStatus === "false_positive") {
       try {
@@ -742,7 +743,7 @@ export default function AnalystDashboard() {
       }
       return;
     }
-    
+
     // For non-status-changing triage updates (e.g. in_review), safe direct write
     try {
       await updateDoc(doc(db, "issues", issueId), {
@@ -771,7 +772,7 @@ export default function AnalystDashboard() {
         status: "containment_pending_approval",
         escalatedTo: "soc_manager",
         assignedTo: null,
-        visibleTo: ["soc_l2", "soc_manager"],
+        visibleTo: getVisibleToForStatus("containment_pending_approval"),
         requestedBy: auth.currentUser?.uid,
         requestedAt: serverTimestamp(),
         containmentRequested: true,
@@ -823,7 +824,7 @@ export default function AnalystDashboard() {
     const issue = issueSnap.data();
 
     // Role-based control - only IR can submit
-    if (analystTeam !== "incident_response") {
+    if (normalizeRole(analystTeam) !== "ir") {
       alert("❌ Unauthorized: Only IR team can submit containment actions");
       return;
     }
@@ -843,10 +844,10 @@ export default function AnalystDashboard() {
           timestamp: serverTimestamp()
         },
         managerDecision: null,
-        visibleTo: ["soc_l2", "soc_manager", "ir"], // Always preserve L2 visibility
+        visibleTo: getVisibleToForStatus("containment_action_submitted"),
         updatedAt: serverTimestamp()
       });
-      console.log(`🔴 IR ACTION SUBMITTED:`, { type: action, details, performedBy: auth.currentUser?.uid, visibleTo: ["soc_l2", "soc_manager", "ir"] });
+      console.log(`🔴 IR ACTION SUBMITTED:`, { type: action, details, performedBy: auth.currentUser?.uid, visibleTo: getVisibleToForStatus("containment_action_submitted") });
       setToast(`✅ Containment action submitted for manager review`);
     } catch (err) {
       const msg = err?.message || "Submission failed";
@@ -862,7 +863,7 @@ export default function AnalystDashboard() {
     const issue = issueSnap.data();
 
     // Role-based control - only IR can update actions
-    if (analystTeam !== "incident_response") {
+    if (normalizeRole(analystTeam) !== "ir") {
       alert("❌ Unauthorized: Only IR team can update containment actions");
       return;
     }
@@ -926,18 +927,18 @@ export default function AnalystDashboard() {
     const workload = {};
     // Include incidents assigned to current user's UID OR to their team string
     const teamStrings = {
-      "incident_response": "ir",
+      "ir": "ir",
       "soc_l2": "soc_l2",
       "soc_l1": "soc_l1",
       "threat_hunter": "threat_hunter"
     };
     const userTeamString = teamStrings[analystTeam] || null;
-    
+
     const activeIssues = issues.filter(i => !i.isDeleted && i.status !== "resolved" && (
       i.assignedTo === auth.currentUser?.uid ||
       (userTeamString && i.assignedTo === userTeamString)
     ));
-    
+
     activeIssues.forEach(issue => {
       const analyst = issue.assignedTo || "unassigned";
       if (!workload[analyst]) {
@@ -949,7 +950,7 @@ export default function AnalystDashboard() {
       if (issue.escalated) workload[analyst].escalated++;
       if (issue.status === "resolved") workload[analyst].resolved++;
     });
-    
+
     return workload;
   }, [issues, nowTick, analystTeam]);
 
@@ -969,7 +970,7 @@ export default function AnalystDashboard() {
       } else {
         approaching.push(issue);
       }
-      
+
       if (issue.status === "open" && getSlaFlag(issue) === "delayed") {
         delayedOpen.push(issue);
       }
@@ -1024,7 +1025,7 @@ export default function AnalystDashboard() {
       locations[issue.location] = (locations[issue.location] || 0) + 1;
     });
     return Object.entries(locations)
-      .sort(([,a], [,b]) => b - a)
+      .sort(([, a], [, b]) => b - a)
       .slice(0, 3)
       .map(([loc, count]) => ({ location: loc, count }));
   }, [issues]);
@@ -1042,7 +1043,7 @@ export default function AnalystDashboard() {
 
   // 8. Weekly Ops Summary
   const weeklySummary = useMemo(() => {
-    const last7Days = issues.filter(i => !i.isDeleted && 
+    const last7Days = issues.filter(i => !i.isDeleted &&
       tsToMillis(i.createdAt) > Date.now() - 7 * 24 * 60 * 60 * 1000 &&
       i.assignedTo === auth.currentUser?.uid
     );
@@ -1067,7 +1068,7 @@ export default function AnalystDashboard() {
       i.assignedTo === auth.currentUser?.uid || // Assigned to current user
       (!i.assignedTo && i.status === "open") // Unassigned open incidents
     ));
-    
+
     const open = active.filter(i => i.status === "open").length;
     const assigned = active.filter(i => i.status === "assigned").length;
     const inProgress = active.filter(i => i.status === "in_progress").length;
@@ -1082,8 +1083,8 @@ export default function AnalystDashboard() {
   const updateStatus = async (issue, nextStatus) => {
     try {
       const note = nextStatus === "in_progress" ? "Investigation started" :
-                   nextStatus === "resolved" ? "Incident resolved" :
-                   `Status updated to ${nextStatus}`;
+        nextStatus === "resolved" ? "Incident resolved" :
+          `Status updated to ${nextStatus}`;
       const result = await callUpdateIncidentStatus(issue.id, nextStatus, note);
       setToast(result.message || `✅ Status → ${nextStatus}`);
     } catch (err) {
@@ -1136,7 +1137,7 @@ export default function AnalystDashboard() {
   return (
     <AnalystDashboardErrorBoundary>
       <div style={{ padding: 16 }}>
-        
+
         {/* 🔹 4 — Show Toast Message */}
         {toast && (
           <div
@@ -1155,1150 +1156,1154 @@ export default function AnalystDashboard() {
             {toast}
           </div>
         )}
-      
-      {/* 🔹 STEP 7 — DISPLAY ANALYST LEVEL BADGE */}
-      <div style={{ 
-        background: "rgba(6, 182, 212, 0.1)", 
-        borderRadius: 12, 
-        padding: 12, 
-        marginBottom: 16, 
-        border: "1px solid rgba(6, 182, 212, 0.3)" 
-      }}>
-        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-main)" }}>
-          🎯 Logged in as: SOC Analyst {analystLevel || 'Loading...'} | Team: {analystTeam || 'Loading...'}
-        </div>
-      </div>
 
-      {/* 🔹 ALERTS SYSTEM */}
-      {activeAlerts.length > 0 && (
-        <div className="glass-panel" style={{ padding: 16, marginBottom: 16 }}>
-          <h3 style={{ margin: "0 0 12px 0", color: "var(--text-main)" }}>🚨 Active Alerts</h3>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {activeAlerts.map(alert => (
-              <div key={alert.id} style={{
-                padding: 12,
-                borderRadius: 8,
-                border: alert.type === 'critical' 
-                  ? "1px solid var(--danger)" 
-                  : alert.type === 'warning'
-                  ? "1px solid var(--warning)"
-                  : "1px solid var(--primary)",
-                background: alert.type === 'critical'
-                  ? "rgba(239, 68, 68, 0.1)"
-                  : alert.type === 'warning'
-                  ? "rgba(245, 158, 11, 0.1)"
-                  : "rgba(25, 118, 210, 0.1)"
-              }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{
-                    fontSize: 16,
-                    color: alert.type === 'critical' 
-                      ? "var(--danger)"
-                      : alert.type === 'warning'
-                      ? "var(--warning)"
-                      : "var(--primary)"
-                  }}>
-                    {alert.type === 'critical' ? "🚨" : alert.type === 'warning' ? "⚠️" : "ℹ️"}
-                  </span>
-                  <div style={{ flex: 1 }}>
-                    <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text-main)" }}>
-                      {alert.title}
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                      {alert.message}
+        {/* 🔹 STEP 7 — DISPLAY ANALYST LEVEL BADGE */}
+        <div style={{
+          background: "rgba(6, 182, 212, 0.1)",
+          borderRadius: 12,
+          padding: 12,
+          marginBottom: 16,
+          border: "1px solid rgba(6, 182, 212, 0.3)"
+        }}>
+          <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-main)" }}>
+            🎯 Logged in as: SOC Analyst {analystLevel || 'Loading...'} | Team: {analystTeam || 'Loading...'}
+          </div>
+        </div>
+
+        {/* 🔹 ALERTS SYSTEM */}
+        {activeAlerts.length > 0 && (
+          <div className="glass-panel" style={{ padding: 16, marginBottom: 16 }}>
+            <h3 style={{ margin: "0 0 12px 0", color: "var(--text-main)" }}>🚨 Active Alerts</h3>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {activeAlerts.map(alert => (
+                <div key={alert.id} style={{
+                  padding: 12,
+                  borderRadius: 8,
+                  border: alert.type === 'critical'
+                    ? "1px solid var(--danger)"
+                    : alert.type === 'warning'
+                      ? "1px solid var(--warning)"
+                      : "1px solid var(--primary)",
+                  background: alert.type === 'critical'
+                    ? "rgba(239, 68, 68, 0.1)"
+                    : alert.type === 'warning'
+                      ? "rgba(245, 158, 11, 0.1)"
+                      : "rgba(25, 118, 210, 0.1)"
+                }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{
+                      fontSize: 16,
+                      color: alert.type === 'critical'
+                        ? "var(--danger)"
+                        : alert.type === 'warning'
+                          ? "var(--warning)"
+                          : "var(--primary)"
+                    }}>
+                      {alert.type === 'critical' ? "🚨" : alert.type === 'warning' ? "⚠️" : "ℹ️"}
+                    </span>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text-main)" }}>
+                        {alert.title}
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        {alert.message}
+                      </div>
                     </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      <h2 style={{ marginBottom: 10 }}>
-        {normalizedRole === "soc_l1" ? "SOC L1 Alert Triage Console" : "SOC Analyst Console"}
-      </h2>
+        <h2 style={{ marginBottom: 10 }}>
+          {normalizedRole === "soc_l1" ? "SOC L1 Alert Triage Console" : "SOC Analyst Console"}
+        </h2>
 
-      {/* OVERVIEW STATS */}
-      <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
-        <h3>🔍 Operations Overview</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 12, marginTop: 12 }}>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(6, 182, 212, 0.1)", borderRadius: 12, border: "1px solid rgba(6, 182, 212, 0.3)" }}>
-            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.open}</div>
-            <div style={{ color: "var(--text-muted)" }}>Open</div>
-          </div>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(139, 92, 246, 0.1)", borderRadius: 12, border: "1px solid rgba(139, 92, 246, 0.3)" }}>
-            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.assigned}</div>
-            <div style={{ color: "var(--text-muted)" }}>Assigned</div>
-          </div>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(168, 85, 247, 0.1)", borderRadius: 12, border: "1px solid rgba(168, 85, 247, 0.3)" }}>
-            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.inProgress}</div>
-            <div style={{ color: "var(--text-muted)" }}>In Progress</div>
-          </div>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(16, 185, 129, 0.1)", borderRadius: 12, border: "1px solid rgba(16, 185, 129, 0.3)" }}>
-            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--success)" }}>{overallStats.resolved}</div>
-            <div style={{ color: "var(--text-muted)" }}>Resolved</div>
-          </div>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(239, 68, 68, 0.1)", borderRadius: 12, border: "1px solid rgba(239, 68, 68, 0.3)" }}>
-            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--danger)" }}>{overallStats.breached}</div>
-            <div style={{ color: "var(--text-muted)" }}>SLA Breached</div>
-          </div>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(245, 158, 11, 0.1)", borderRadius: 12, border: "1px solid rgba(245, 158, 11, 0.3)" }}>
-            <div style={{ fontSize: 24, fontWeight: 900, color: "var(--warning)" }}>{overallStats.escalated}</div>
-            <div style={{ color: "var(--text-muted)" }}>Escalated</div>
-          </div>
-        </div>
-      </div>
-
-      {/* WEEKLY SUMMARY */}
-      <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
-        <h3>📈 Weekly Ops Summary</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 12, marginTop: 12 }}>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(6, 182, 212, 0.1)", borderRadius: 12, border: "1px solid rgba(6, 182, 212, 0.3)" }}>
-            <div style={{ fontSize: 20, fontWeight: 900, color: "var(--text-main)" }}>{weeklySummary.total}</div>
-            <div style={{ color: "var(--text-muted)" }}>Total Incidents</div>
-          </div>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(16, 185, 129, 0.1)", borderRadius: 12, border: "1px solid rgba(16, 185, 129, 0.3)" }}>
-            <div style={{ fontSize: 20, fontWeight: 900, color: "var(--success)" }}>{weeklySummary.resolved}</div>
-            <div style={{ color: "var(--text-muted)" }}>Resolved</div>
-          </div>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(239, 68, 68, 0.1)", borderRadius: 12, border: "1px solid rgba(239, 68, 68, 0.3)" }}>
-            <div style={{ fontSize: 20, fontWeight: 900, color: "var(--danger)" }}>{weeklySummary.slaBreached}</div>
-            <div style={{ color: "var(--text-muted)" }}>SLA Breached</div>
-          </div>
-          <div style={{ textAlign: "center", padding: 16, background: "rgba(245, 158, 11, 0.1)", borderRadius: 12, border: "1px solid rgba(245, 158, 11, 0.3)" }}>
-            <div style={{ fontSize: 20, fontWeight: 900, color: "var(--warning)" }}>{weeklySummary.resolutionRate}%</div>
-            <div style={{ color: "var(--text-muted)" }}>Resolution Rate</div>
-          </div>
-        </div>
-      </div>
-
-      {/* 🔹 STEP 6: THREAT HUNTER PANELS */}
-      {canThreatHunt && (
+        {/* OVERVIEW STATS */}
         <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
-          <h3>🔍 Threat Hunting Intelligence</h3>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginTop: 12 }}>
-            <div>
-              <h4 style={{ color: "var(--text-main)", marginBottom: 8 }}>🎯 Similar Incident Clusters</h4>
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                Detect patterns and campaign activities across multiple incidents
-              </div>
+          <h3>🔍 Operations Overview</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 12, marginTop: 12 }}>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(6, 182, 212, 0.1)", borderRadius: 12, border: "1px solid rgba(6, 182, 212, 0.3)" }}>
+              <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.open}</div>
+              <div style={{ color: "var(--text-muted)" }}>Open</div>
             </div>
-            <div>
-              <h4 style={{ color: "var(--text-main)", marginBottom: 8 }}>🛡 MITRE ATT&CK Mapping</h4>
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                Threat intelligence and technique analysis for proactive defense
-              </div>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(139, 92, 246, 0.1)", borderRadius: 12, border: "1px solid rgba(139, 92, 246, 0.3)" }}>
+              <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.assigned}</div>
+              <div style={{ color: "var(--text-muted)" }}>Assigned</div>
+            </div>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(168, 85, 247, 0.1)", borderRadius: 12, border: "1px solid rgba(168, 85, 247, 0.3)" }}>
+              <div style={{ fontSize: 24, fontWeight: 900, color: "var(--text-main)" }}>{overallStats.inProgress}</div>
+              <div style={{ color: "var(--text-muted)" }}>In Progress</div>
+            </div>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(16, 185, 129, 0.1)", borderRadius: 12, border: "1px solid rgba(16, 185, 129, 0.3)" }}>
+              <div style={{ fontSize: 24, fontWeight: 900, color: "var(--success)" }}>{overallStats.resolved}</div>
+              <div style={{ color: "var(--text-muted)" }}>Resolved</div>
+            </div>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(239, 68, 68, 0.1)", borderRadius: 12, border: "1px solid rgba(239, 68, 68, 0.3)" }}>
+              <div style={{ fontSize: 24, fontWeight: 900, color: "var(--danger)" }}>{overallStats.breached}</div>
+              <div style={{ color: "var(--text-muted)" }}>SLA Breached</div>
+            </div>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(245, 158, 11, 0.1)", borderRadius: 12, border: "1px solid rgba(245, 158, 11, 0.3)" }}>
+              <div style={{ fontSize: 24, fontWeight: 900, color: "var(--warning)" }}>{overallStats.escalated}</div>
+              <div style={{ color: "var(--text-muted)" }}>Escalated</div>
             </div>
           </div>
         </div>
-      )}
 
-      {/* LIVE INCIDENTS MONITOR */}
-      <div className="glass-panel" style={{ padding: 20 }}>
-        <h3>🔴 Live Incidents Monitor</h3>
-        <div style={{ maxHeight: 400, overflowY: "auto", marginTop: 12 }}>
-          {(() => {
-            // Normalize role for display filter
-            const normalizedRole = normalizeRole(analystTeam);
-            
-            // Filter incidents based on user role using unified visibility function
-            const displayIncidents = issues.filter(incident => 
-              !incident.isDeleted && isVisibleToRole(incident, normalizedRole)
-            );
-            
-            console.log(" Display Filter Debug - analystTeam:", analystTeam);
-            console.log(" Display Filter Debug - total issues:", issues.length);
-            console.log(" Display Filter Debug - IR assigned issues:", issues.filter(i => i.assignedTo === "ir").length);
-            console.log(" Display Filter Debug - displayIncidents length:", displayIncidents.length);
-            
-            return displayIncidents.slice(0, 20).map(issue => {
-            // 🔹 2 — Detect Warning in Incident Card
-            const slaWarning = getSlaWarning(issue);
-            
-            // 🔹 STEP 5 — Calculate incident age for SOC L1
-            const getIncidentAge = (createdAt) => {
-              if (!createdAt) return "Unknown";
-              const now = Date.now();
-              const created = tsToMillis(createdAt);
-              const diffMs = now - created;
-              const diffMins = Math.floor(diffMs / (1000 * 60));
-              const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
-              const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-              
-              if (diffMins < 60) return `${diffMins} min ago`;
-              if (diffHours < 24) return `${diffHours} hour${diffHours > 1 ? 's' : ''} ago`;
-              return `${diffDays} day${diffDays > 1 ? 's' : ''} ago`;
-            };
-            
-            // 🔹 STEP 6 — Get severity badge color for SOC L1
-            const getSeverityBadge = (urgency) => {
-              const colors = {
-                low: { bg: "#6c757d", text: "LOW" },
-                medium: { bg: "#007bff", text: "MEDIUM" },
-                high: { bg: "#fd7e14", text: "HIGH" },
-                critical: { bg: "#dc3545", text: "CRITICAL" }
-              };
-              return colors[urgency?.toLowerCase()] || colors.low;
-            };
-            
-            return (
-            <div key={issue.id} style={{ 
-              // 🔹 3 — Highlight Card Border
-              border: getSlaDisplay(issue).breached
-                ? "2px solid red"
-                : slaWarning
-                ? "2px solid orange"
-                : "1px solid var(--glass-border)", 
-              borderRadius: 8, 
-              padding: 12, 
-              marginBottom: 8,
-              background: getSlaDisplay(issue).breached ? "rgba(239, 68, 68, 0.1)" : "rgba(0, 0, 0, 0.2)"
-            }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
-                <div style={{ flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                    <div style={{ fontWeight: 900, fontSize: 14, color: "var(--text-main)" }}>
-                      {issue.title}
-                      {issue.locked && (
-                        <span style={{color:"red",fontWeight:"bold",marginLeft:8}}>
-                          🔒 Manager Locked
-                        </span>
-                      )}
-                      {isL2 && issue.status === "escalation_pending" && (
-                        <span style={{
-                          background: "#ffc107",
-                          color: "#000",
-                          padding: "2px 8px",
-                          borderRadius: "12px",
-                          fontSize: "10px",
-                          fontWeight: "600",
-                          marginLeft: "8px"
-                        }}>
-                          🟡 Waiting for Manager Approval
-                        </span>
-                      )}
-                      {isL2 && issue.escalationApproved === true && (
-                        <span style={{
-                          background: "#28a745",
-                          color: "#fff",
-                          padding: "2px 8px",
-                          borderRadius: "12px",
-                          fontSize: "10px",
-                          fontWeight: "600",
-                          marginLeft: "8px"
-                        }}>
-                          ✅ Incident escalated to ir
-                        </span>
-                      )}
-                      {issue.assignedTo === "soc_l2" && (
-                        <span style={{
-                          background: "#ff9800",
-                          color: "#fff",
-                          padding: "2px 8px",
-                          borderRadius: "12px",
-                          fontSize: "10px",
-                          fontWeight: "600",
-                          marginLeft: "8px"
-                        }}>
-                          ⚡ Escalated to soc_l2
-                        </span>
-                      )}
-                      {issue.triageStatus === "confirmed_threat" && (
-                        <span style={{
-                          background:"#d32f2f",
-                          color:"#fff",
-                          padding:"2px 6px",
-                          borderRadius:12,
-                          fontSize:10,
-                          marginLeft: "8px"
-                        }}>
-                          🚨 Threat Confirmed
-                        </span>
-                      )}
-                    </div>
-                    {/* 🔹 STEP 7 — Add Severity Badge for SOC L1 */}
-                    {isL1 && (
-                      <span style={{
-                        background: getSeverityBadge(issue.urgency).bg,
-                        color: "#fff",
-                        padding: "2px 6px",
-                        borderRadius: 4,
-                        fontSize: 10,
-                        fontWeight: 600
-                      }}>
-                        {getSeverityBadge(issue.urgency).text}
-                      </span>
-                    )}
-                    {/* 🔹 STEP 8 — Add Triage Required Badge for SOC L1 */}
-                    {isL1 && issue.status === "open" && (
-                      <span style={{
-                        background: "#fd7e14",
-                        color: "#fff",
-                        padding: "2px 6px",
-                        borderRadius: 4,
-                        fontSize: 10,
-                        fontWeight: 600
-                      }}>
-                        TRIAGE REQUIRED
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 12, marginTop: 6, color: "var(--text-muted)" }}>
-                    {/* � STEP 9 — Add Incident Age for SOC L1 */}
-                    {isL1 ? (
-                      <span>⏱ Reported {getIncidentAge(issue.createdAt)}</span>
-                    ) : (
-                      <span>� {issue.location} • 🧠 {issue.category} • 👷 {getAnalystDisplayLabel(issue.assignedTo, usersData)}</span>
-                    )}
-                  </div>
-                  
-                  {/* 🔹 2 — Add Severity Dropdown in Incident Card */}
-                  {isL2 && (
-                    <select
-                      defaultValue={issue.urgency}
-                      onChange={(e) => adjustSeverity(issue.id, e.target.value)}
-                      style={{ 
-                        marginTop: 6,
-                        padding: "4px 8px",
-                        borderRadius: 4,
-                        fontSize: 11,
-                        border: "1px solid var(--glass-border)",
-                        background: "var(--glass-bg)",
-                        color: "var(--text-main)"
-                      }}
-                    >
-                      <option value="low">Low</option>
-                      <option value="medium">Medium</option>
-                      <option value="high">High</option>
-                    </select>
-                  )}
-                  
-                  {/* 🔹 2 — Add Triage Action Buttons Inside Incident Card */}
-                  {isL2 && (
-                    <div style={{ marginTop: 8 }}>
-                      <button 
-                        onClick={() => updateTriageStatus(issue.id, "in_review")}
-                        style={{
-                          background: "var(--secondary)",
-                          color: "#fff",
-                          border: "none",
-                          padding: "4px 8px",
-                          borderRadius: 4,
-                          fontSize: 10,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                          marginRight: 4
-                        }}
-                      >
-                        🔍 Mark In Review
-                      </button>
-                      
-                      <button 
-                        onClick={() => updateTriageStatus(issue.id, "false_positive")}
-                        style={{
-                          background: "var(--warning)",
-                          color: "#fff",
-                          border: "none",
-                          padding: "4px 8px",
-                          borderRadius: 4,
-                          fontSize: 10,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                          marginRight: 4
-                        }}
-                      >
-                        ❌ Mark False Positive
-                      </button>
-                      
-                      <button 
-                        onClick={() => updateTriageStatus(issue.id, "confirmed_threat")}
-                        style={{
-                          background: "var(--danger)",
-                          color: "#fff",
-                          border: "none",
-                          padding: "4px 8px",
-                          borderRadius: 4,
-                          fontSize: 10,
-                          fontWeight: 600,
-                          cursor: "pointer"
-                        }}
-                      >
-                        🚨 Confirm Threat
-                      </button>
-                    </div>
-                  )}
-                  
-                  {/* 🔹 2 — Add Containment Button in Incident Card */}
-                  {isL2 && issue.escalatedTo === "soc_l2" && !issue.containmentRequested && (
-                    <button
-                      disabled={issue.locked === true}
-                      onClick={() => requestContainment(issue.id)}
-                      style={{
-                        marginTop: 6,
-                        background: "var(--warning)",
-                        color: "#fff",
-                        border: "none",
-                        padding: "4px 8px",
-                        borderRadius: 4,
-                        fontSize: 10,
-                        fontWeight: 600,
-                        cursor: "pointer"
-                      }}
-                    >
-                      🛡️ Request IR Containment
-                    </button>
-                  )}
+        {/* WEEKLY SUMMARY */}
+        <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
+          <h3>📈 Weekly Ops Summary</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 12, marginTop: 12 }}>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(6, 182, 212, 0.1)", borderRadius: 12, border: "1px solid rgba(6, 182, 212, 0.3)" }}>
+              <div style={{ fontSize: 20, fontWeight: 900, color: "var(--text-main)" }}>{weeklySummary.total}</div>
+              <div style={{ color: "var(--text-muted)" }}>Total Incidents</div>
+            </div>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(16, 185, 129, 0.1)", borderRadius: 12, border: "1px solid rgba(16, 185, 129, 0.3)" }}>
+              <div style={{ fontSize: 20, fontWeight: 900, color: "var(--success)" }}>{weeklySummary.resolved}</div>
+              <div style={{ color: "var(--text-muted)" }}>Resolved</div>
+            </div>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(239, 68, 68, 0.1)", borderRadius: 12, border: "1px solid rgba(239, 68, 68, 0.3)" }}>
+              <div style={{ fontSize: 20, fontWeight: 900, color: "var(--danger)" }}>{weeklySummary.slaBreached}</div>
+              <div style={{ color: "var(--text-muted)" }}>SLA Breached</div>
+            </div>
+            <div style={{ textAlign: "center", padding: 16, background: "rgba(245, 158, 11, 0.1)", borderRadius: 12, border: "1px solid rgba(245, 158, 11, 0.3)" }}>
+              <div style={{ fontSize: 20, fontWeight: 900, color: "var(--warning)" }}>{weeklySummary.resolutionRate}%</div>
+              <div style={{ color: "var(--text-muted)" }}>Resolution Rate</div>
+            </div>
+          </div>
+        </div>
 
-                  {/* 🔹 Withdraw Request Button */}
-                  {isL2 && issue.escalatedTo !== "soc_l2" && issue.approvalStatus === "pending" && (
-                    <button
-                      disabled={issue.locked === true}
-                      onClick={() => withdrawRequest(issue.id)}
-                      style={{
-                        marginTop: 6,
-                        background: "rgba(239,68,68,0.2)",
-                        color: "#fff",
-                        border: "1px solid rgba(239,68,68,0.3)",
-                        padding: "4px 8px",
-                        borderRadius: 4,
-                        fontSize: 10,
-                        fontWeight: 600,
-                        cursor: "pointer"
-                      }}
-                    >
-                      ↩️ Withdraw Request
-                    </button>
-                  )}
-
-                  {/* 🔹 Approval Status Badge */}
-                  {issue.approvalStatus && (
-                    <div style={{ marginTop: 4, fontSize: 11, fontWeight: 600 }}>
-                      {issue.approvalStatus === "approved" && (
-                        <span style={{ background: "#22c55e", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
-                          ✅ Approved
-                        </span>
-                      )}
-                      {issue.approvalStatus === "rejected" && (
-                        <span style={{ background: "#ef4444", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
-                          ❌ Rejected
-                        </span>
-                      )}
-                      {issue.approvalStatus === "pending" && (
-                        <span style={{ background: "#f59e0b", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
-                          ⏳ Pending Approval
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  <div style={{ marginTop: 4, fontSize: 12, color: getSlaDisplay(issue).color }}>
-                    {getSlaDisplay(issue).label}
-                  </div>
-                  
-                  {/* 🔹 STEP 3 — Add IR Containment Panel in Incident Card */}
-                  {isIR && (
-                    <div style={{ marginTop: 10, padding: 8, background: "rgba(0,0,0,0.05)", borderRadius: 4 }}>
-                      <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>Containment Actions</b>
-
-                      {/* Show manager decision if rejected or review_again */}
-                      {(issue.status === "containment_rejected" || issue.status === "containment_review_again") && issue.managerDecision && (
-                        <div style={{ marginTop: 4, padding: 4, background: "rgba(239,68,68,0.1)", borderRadius: 4, fontSize: 11 }}>
-                          <div style={{ color: "#ef4444", fontWeight: "bold" }}>
-                            {issue.status === "containment_rejected" ? "❌ Action Rejected" : "⚠ Manager requested changes"}
-                          </div>
-                          <div style={{ color: "#aaa" }}>{issue.managerDecision.comment}</div>
-                        </div>
-                      )}
-
-                      {/* Show submit buttons when IR can submit action (in_progress or rejected only, not review_again) */}
-                      {(issue.status === "containment_in_progress" || issue.status === "containment_rejected") && (
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => submitContainmentAction(issue.id, "block_ip", "Block malicious IP address")}
-                            style={{
-                              background: "var(--danger)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Submit Block IP
-                          </button>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => submitContainmentAction(issue.id, "patch_system", "Patch vulnerable system")}
-                            style={{
-                              background: "var(--warning)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Submit Patch System
-                          </button>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => submitContainmentAction(issue.id, "isolate_host", "Isolate compromised host")}
-                            style={{
-                              background: "var(--secondary)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Submit Isolate Host
-                          </button>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => submitContainmentAction(issue.id, "disable_account", "Disable compromised account")}
-                            style={{
-                              background: "var(--primary)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Submit Disable Account
-                          </button>
-                        </div>
-                      )}
-
-                      {/* Show action buttons without submit for review_again state */}
-                      {issue.status === "containment_review_again" && (
-                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => updateContainmentAction(issue.id, "block_ip", "Block malicious IP address")}
-                            style={{
-                              background: "var(--danger)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Block IP
-                          </button>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => updateContainmentAction(issue.id, "patch_system", "Patch vulnerable system")}
-                            style={{
-                              background: "var(--warning)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Patch System
-                          </button>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => updateContainmentAction(issue.id, "isolate_host", "Isolate compromised host")}
-                            style={{
-                              background: "var(--secondary)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Isolate Host
-                          </button>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => updateContainmentAction(issue.id, "disable_account", "Disable compromised account")}
-                            style={{
-                              background: "var(--primary)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Disable Account
-                          </button>
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => submitContainmentAction(issue.id, issue.irAction?.type || "block_ip", issue.irAction?.details || "Updated action")}
-                            style={{
-                              background: "var(--success)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "4px 8px",
-                              borderRadius: 4,
-                              fontSize: 10,
-                              opacity: issue.locked ? 0.5 : 1,
-                              cursor: issue.locked ? "not-allowed" : "pointer"
-                            }}
-                          >
-                            Resubmit
-                          </button>
-                        </div>
-                      )}
-
-                      {/* Show execute button when manager approved */}
-                      {issue.status === "containment_approved" && issue.irAction && (
-                        <div style={{ marginTop: 4, padding: 4, background: "rgba(34,197,94,0.1)", borderRadius: 4 }}>
-                          <div style={{ color: "#22c55e", fontWeight: "bold", fontSize: 11 }}>
-                            ✅ Action Approved: {issue.irAction.type}
-                          </div>
-                          <div style={{ color: "#aaa", fontSize: 10 }}>{issue.irAction.details}</div>
-                        </div>
-                      )}
-
-                      {/* Show submitted status */}
-                      {issue.status === "containment_action_submitted" && (
-                        <div style={{ marginTop: 4, padding: 4, background: "rgba(245,158,11,0.1)", borderRadius: 4 }}>
-                          <div style={{ color: "#f59e0b", fontWeight: "bold", fontSize: 11 }}>
-                            🟡 Action Submitted - Awaiting Manager Review
-                          </div>
-                          <div style={{ color: "#aaa", fontSize: 10 }}>{issue.irAction?.details}</div>
-                        </div>
-                      )}
-
-                      {/* Show executed status */}
-                      {issue.status === "containment_executed" && (
-                        <div style={{ marginTop: 4, padding: 4, background: "rgba(16,185,129,0.1)", borderRadius: 4 }}>
-                          <div style={{ color: "#10b981", fontWeight: "bold", fontSize: 11 }}>
-                            ✅ Containment Executed Successfully
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* 🔹 Display IR Actions */}
-                  {issue.containmentActions && issue.containmentActions.length > 0 && (
-                    <div style={{ marginTop: 8, padding: 8, background: "rgba(0,255,0,0.05)", borderRadius: 4 }}>
-                      <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>Execution Log</b>
-                      {issue.containmentActions.map((action, idx) => (
-                        <div key={idx} style={{ fontSize: 11, color: "#aaa", marginTop: 2 }}>
-                          {action.action} by {action.performedBy} at {action.timestamp?.toDate?.()?.toLocaleString() || "Unknown"}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  
-                  {/* 🔹 3 — Add Notes Panel Inside Each Live Incident Card */}
-                  {isL1 && (
-                    <textarea
-                      placeholder="Add investigation notes..."
-                      value={noteText}
-                      onChange={(e) => setNoteText(e.target.value)}
-                      style={{ 
-                        width: "100%", 
-                        marginTop: 8, 
-                        padding: 8,
-                        borderRadius: 4,
-                        border: "1px solid var(--glass-border)",
-                        background: "var(--glass-bg)",
-                        color: "var(--text-main)",
-                        fontSize: 12,
-                        minHeight: 60,
-                        resize: "vertical"
-                      }}
-                    />
-                  )}
-                  
-                  {isL1 && issue.status !== "resolved" && (
-                    <button
-                      disabled={issue.locked === true}
-                      onClick={() => addNote(issue.id)}
-                      style={{ 
-                        marginTop: 6,
-                        background: "var(--primary)",
-                        color: "#fff",
-                        border: "none",
-                        padding: "6px 12px",
-                        borderRadius: 4,
-                        fontSize: 11,
-                        fontWeight: 600,
-                        cursor: "pointer"
-                      }}
-                    >
-                      📝 Add Note
-                    </button>
-                  )}
-                  
-                  {/* 🔹 4 — Display Analyst Notes Below Timeline */}
-                  {issue.analystNotes?.length > 0 && (
-                    <div style={{ marginTop: 12, padding: 8, background: "rgba(0,0,0,0.1)", borderRadius: 4 }}>
-                      <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>📝 Analyst Notes</b>
-                      {issue.analystNotes.map((n, idx) => (
-                        <div key={idx} style={{ 
-                          fontSize: 11, 
-                          color: "var(--text-muted)", 
-                          marginBottom: 4,
-                          padding: 4,
-                          background: "rgba(255,255,255,0.05)",
-                          borderRadius: 3,
-                          borderLeft: "2px solid var(--primary)"
-                        }}>
-                          <div style={{ fontSize: 10, color: "var(--text-muted)", marginBottom: 2 }}>
-                            {formatTimeAgo(tsToMillis(n.at))} • {getAnalystDisplayLabel(n.by, usersData)}
-                          </div>
-                          <div>{n.note}</div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  
-                  {/* 🔹 6 — Display Timeline Inside Incident Card */}
-                  {issue.investigationHistory?.length > 0 && (
-                    <div style={{ marginTop: 8, padding: 8, background: "rgba(0,0,0,0.05)", borderRadius: 4 }}>
-                      <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>🕐 Investigation Timeline</b>
-                      {issue.investigationHistory.map((h, idx) => (
-                        <div key={idx} style={{ 
-                          fontSize: 12, 
-                          color: "var(--text-muted)", 
-                          marginBottom: 4,
-                          padding: 4,
-                          background: "rgba(255,255,255,0.03)",
-                          borderRadius: 3,
-                          borderLeft: "2px solid var(--secondary)"
-                        }}>
-                          <div style={{ fontSize: 10, color: "var(--text-muted)", marginBottom: 2 }}>
-                            {h.action} at {new Date(h.at?.seconds * 1000).toLocaleTimeString()}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+        {/* 🔹 STEP 6: THREAT HUNTER PANELS */}
+        {canThreatHunt && (
+          <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>
+            <h3>🔍 Threat Hunting Intelligence</h3>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginTop: 12 }}>
+              <div>
+                <h4 style={{ color: "var(--text-main)", marginBottom: 8 }}>🎯 Similar Incident Clusters</h4>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  Detect patterns and campaign activities across multiple incidents
                 </div>
-                <div style={{ textAlign: "right", marginLeft: 12 }}>
-                  <div style={{ fontSize: 12, fontWeight: 900, color: getSlaDisplay(issue).color }}>
-                    {getSlaDisplay(issue).label}
-                  </div>
-                  
-                  {/* 🔹 4 — Add Warning Label */}
-                  {slaWarning && (
-                    <span style={{
-                      display: "block",
-                      marginTop: 4,
-                      background: "#f57c00",
-                      color: "#fff",
-                      padding: "2px 6px",
-                      borderRadius: 12,
-                      fontSize: 10,
-                      fontWeight: 600
-                    }}>
-                      ⚠ SLA Near Breach
-                    </span>
-                  )}
-                  <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4, color: "var(--text-muted)" }}>
-                    {formatTimeAgo(tsToMillis(issue.createdAt))}
-                  </div>
-                  
-                  {/* 🔹 3 — Display Current Triage Status */}
-                  <div style={{ marginTop: 4 }}>
-                    <span style={{
-                      background: issue.triageStatus === "confirmed_threat" ? "var(--danger)" : 
-                                 issue.triageStatus === "false_positive" ? "var(--warning)" : 
-                                 issue.triageStatus === "in_review" ? "var(--secondary)" : "var(--primary)",
-                      color: "#fff",
-                      padding: "2px 6px",
-                      borderRadius: 12,
-                      fontSize: 10,
-                      fontWeight: 600
-                    }}>
-                      {issue.triageStatus || "pending"}
-                    </span>
-                    
-                    {/* 🔹 5 — Add Read-Only Label For Other Teams */}
-                    {!isL1 && (
-                      <span style={{
-                        marginLeft: 8,
-                        background: "#455a64",
-                        color: "#fff",
-                        padding: "2px 6px",
-                        borderRadius: 12,
-                        fontSize: 10,
-                        fontWeight: 600
-                      }}>
-                        Investigation Restricted
-                      </span>
-                    )}
-                    
-                    {/* 🔹 STEP 4 — Show Containment Completed Label */}
-                    {issue.containmentActionTaken && (
-                      <span style={{
-                        marginLeft: 8,
-                        background: "#2e7d32",
-                        color: "#fff",
-                        padding: "2px 6px",
-                        borderRadius: 12,
-                        fontSize: 10,
-                        fontWeight: 600
-                      }}>
-                        Contained: {issue.containmentActionTaken}
-                      </span>
-                    )}
-                    
-                    {/* 🔹 STEP 2 — Show Manager Review Label */}
-                    {issue.readyForManagerReview && (
-                      <span style={{
-                        marginLeft: 8,
-                        background: "#1976d2",
-                        color: "#fff",
-                        padding: "2px 6px",
-                        borderRadius: 12,
-                        fontSize: 10,
-                        fontWeight: 600
-                      }}>
-                        Awaiting Manager Review
-                      </span>
-                    )}
-                  </div>
-                  
-                  {/* 🔹 STEP 5: DYNAMIC INCIDENT ACTIONS */}
-                  <div style={{ display: "flex", gap: 6, marginTop: 8, flexDirection: "column" }}>
-                    {/* Claim button for unassigned incidents and old staff assignments */}
-                    {(!issue.assignedTo || (issue.assignedTo && ["soc_network", "soc_endpoint", "soc_email", "soc_identity", "soc_l1", "soc_l2", "incident_response", "threat_hunter", "forensics", "cloud_security", "network_security", "soc_netw"].includes(issue.assignedTo))) && issue.status === "open" && issue.status !== "resolved" && (
-                      <button 
-                        disabled={issue.locked === true}
-                        onClick={() => {
-                          // BUG FIX #10: also update status to "assigned" when claiming
-                          updateDoc(doc(db, "issues", issue.id), {
-                            assignedTo: auth.currentUser?.uid,
-                            assignedAt: serverTimestamp(),
-                            status: "assigned",   // BUG FIX: was missing, incident stayed "open"
-                            statusHistory: arrayUnion({
-                              status: "assigned",
-                              at: Timestamp.now(),
-                              note: `Claimed by ${auth.currentUser?.email}`
-                            }),
-                            updatedAt: serverTimestamp()
-                          });
-                        }}
-                        style={{
-                          background: "var(--success)",
-                          color: "#fff",
-                          border: "none",
-                          padding: "6px 12px",
-                          borderRadius: 4,
-                          fontSize: 11,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                          marginBottom: 4
-                        }}
-                      >
-                        🎯 Claim Incident
-                      </button>
-                    )}
-                    
-                    {issue.status === "open" && issue.status !== "resolved" && (
-                      <button 
-                        disabled={issue.locked === true}
-                        onClick={() => updateStatus(issue, "in_progress")}
-                        style={{
-                          background: "var(--primary)",
-                          color: "#fff",
-                          border: "none",
-                          padding: "6px 12px",
-                          borderRadius: 4,
-                          fontSize: 11,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                          marginBottom: 4
-                        }}
-                      >
-                        ▶ Start Investigation
-                      </button>
-                    )}
-                    
-                    {/* 🔹 STEP 6 — Add Escalate Button in Incident Card */}
-                    {isL1 && !issue.escalated && issue.status !== "resolved" && issue.triageStatus === "confirmed_threat" && (
-                      <button 
-                        disabled={issue.locked === true}
-                        onClick={() => escalateIncident(issue.id)}
-                        style={{
-                          background: "var(--warning)",
-                          color: "#fff",
-                          border: "none",
-                          padding: "4px 8px",
-                          borderRadius: 4,
-                          fontSize: 10,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                          marginBottom: 4
-                        }}
-                      >
-                        ⚡ Escalate to L2
-                      </button>
-                    )}
-                    
-                    
-                    
-                    {isL1 && (
-                      <div style={{ marginTop: 8 }}>
-                        <button 
-                          onClick={() => startTriage(issue.id)}
-                          style={{
-                            background: "var(--primary)",
-                            color: "#fff",
-                            border: "none",
-                            padding: "6px 12px",
-                            borderRadius: 4,
-                            fontSize: 11,
-                            fontWeight: 600,
-                            cursor: "pointer",
-                            marginRight: 4
-                          }}
-                        >
-                          📋 Start Triage
-                        </button>
-                        <button 
-                          onClick={() => updateTriageStatus(issue.id, "false_positive")}
-                          style={{
-                            background: "var(--secondary)",
+              </div>
+              <div>
+                <h4 style={{ color: "var(--text-main)", marginBottom: 8 }}>🛡 MITRE ATT&CK Mapping</h4>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  Threat intelligence and technique analysis for proactive defense
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* LIVE INCIDENTS MONITOR */}
+        <div className="glass-panel" style={{ padding: 20 }}>
+          <h3>🔴 Live Incidents Monitor</h3>
+          <div style={{ maxHeight: 400, overflowY: "auto", marginTop: 12 }}>
+            {(() => {
+              // Normalize role for display filter
+              const normalizedRole = normalizeRole(analystTeam);
+
+              // Filter incidents based on user role using unified visibility function
+              const displayIncidents = issues.filter(incident =>
+                !incident.isDeleted && isVisibleToRole(incident, normalizedRole)
+              );
+
+              console.log(" Display Filter Debug - analystTeam:", analystTeam);
+              console.log(" Display Filter Debug - total issues:", issues.length);
+              console.log(" Display Filter Debug - IR assigned issues:", issues.filter(i => i.assignedTo === "ir").length);
+              console.log(" Display Filter Debug - displayIncidents length:", displayIncidents.length);
+
+              return displayIncidents.slice(0, 20).map(issue => {
+                // 🔹 2 — Detect Warning in Incident Card
+                const slaWarning = getSlaWarning(issue);
+
+                // 🔹 STEP 5 — Calculate incident age for SOC L1
+                const getIncidentAge = (createdAt) => {
+                  if (!createdAt) return "Unknown";
+                  const now = Date.now();
+                  const created = tsToMillis(createdAt);
+                  const diffMs = now - created;
+                  const diffMins = Math.floor(diffMs / (1000 * 60));
+                  const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
+                  const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+
+                  if (diffMins < 60) return `${diffMins} min ago`;
+                  if (diffHours < 24) return `${diffHours} hour${diffHours > 1 ? 's' : ''} ago`;
+                  return `${diffDays} day${diffDays > 1 ? 's' : ''} ago`;
+                };
+
+                // 🔹 STEP 6 — Get severity badge color for SOC L1
+                const getSeverityBadge = (urgency) => {
+                  const colors = {
+                    low: { bg: "#6c757d", text: "LOW" },
+                    medium: { bg: "#007bff", text: "MEDIUM" },
+                    high: { bg: "#fd7e14", text: "HIGH" },
+                    critical: { bg: "#dc3545", text: "CRITICAL" }
+                  };
+                  return colors[urgency?.toLowerCase()] || colors.low;
+                };
+
+                return (
+                  <div key={issue.id} data-testid={`incident-card-${issue.id}`} style={{
+                    // 🔹 3 — Highlight Card Border
+                    border: getSlaDisplay(issue).breached
+                      ? "2px solid red"
+                      : slaWarning
+                        ? "2px solid orange"
+                        : "1px solid var(--glass-border)",
+                    borderRadius: 8,
+                    padding: 12,
+                    marginBottom: 8,
+                    background: getSlaDisplay(issue).breached ? "rgba(239, 68, 68, 0.1)" : "rgba(0, 0, 0, 0.2)"
+                  }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                      <div style={{ flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                          <div style={{ fontWeight: 900, fontSize: 14, color: "var(--text-main)" }}>
+                            {issue.title}
+                            {issue.locked && (
+                              <span style={{ color: "red", fontWeight: "bold", marginLeft: 8 }}>
+                                🔒 Manager Locked
+                              </span>
+                            )}
+                            {isL2 && issue.status === "escalation_pending" && (
+                              <span style={{
+                                background: "#ffc107",
+                                color: "#000",
+                                padding: "2px 8px",
+                                borderRadius: "12px",
+                                fontSize: "10px",
+                                fontWeight: "600",
+                                marginLeft: "8px"
+                              }}>
+                                🟡 Waiting for Manager Approval
+                              </span>
+                            )}
+                            {isL2 && issue.escalationApproved === true && (
+                              <span style={{
+                                background: "#28a745",
+                                color: "#fff",
+                                padding: "2px 8px",
+                                borderRadius: "12px",
+                                fontSize: "10px",
+                                fontWeight: "600",
+                                marginLeft: "8px"
+                              }}>
+                                ✅ Incident escalated to ir
+                              </span>
+                            )}
+                            {normalizeRole(issue.assignedTo) === "soc_l2" && (
+                              <span style={{
+                                background: "#ff9800",
+                                color: "#fff",
+                                padding: "2px 8px",
+                                borderRadius: "12px",
+                                fontSize: "10px",
+                                fontWeight: "600",
+                                marginLeft: "8px"
+                              }}>
+                                ⚡ Escalated to soc_l2
+                              </span>
+                            )}
+                            {issue.triageStatus === "confirmed_threat" && (
+                              <span style={{
+                                background: "#d32f2f",
+                                color: "#fff",
+                                padding: "2px 6px",
+                                borderRadius: 12,
+                                fontSize: 10,
+                                marginLeft: "8px"
+                              }}>
+                                🚨 Threat Confirmed
+                              </span>
+                            )}
+                          </div>
+                          {/* 🔹 STEP 7 — Add Severity Badge for SOC L1 */}
+                          {isL1 && (
+                            <span style={{
+                              background: getSeverityBadge(issue.urgency).bg,
                               color: "#fff",
-                              border: "none",
-                              padding: "6px 12px",
+                              padding: "2px 6px",
                               borderRadius: 4,
-                              fontSize: 11,
-                              fontWeight: 600,
-                              cursor: "pointer",
-                              marginRight: 4
-                          }}
-                        >
-                          ✅ Mark False Positive
-                        </button>
-                        {issue.status === "in_progress" && issue.triageStatus !== "confirmed_threat" && (
-                          <button
-                            disabled={issue.locked === true}
-                            onClick={() => updateTriageStatus(issue.id, "confirmed_threat")}
+                              fontSize: 10,
+                              fontWeight: 600
+                            }}>
+                              {getSeverityBadge(issue.urgency).text}
+                            </span>
+                          )}
+                          {/* 🔹 STEP 8 — Add Triage Required Badge for SOC L1 */}
+                          {isL1 && issue.status === "open" && (
+                            <span style={{
+                              background: "#fd7e14",
+                              color: "#fff",
+                              padding: "2px 6px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              fontWeight: 600
+                            }}>
+                              TRIAGE REQUIRED
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 12, marginTop: 6, color: "var(--text-muted)" }}>
+                          {/* � STEP 9 — Add Incident Age for SOC L1 */}
+                          {isL1 ? (
+                            <span>⏱ Reported {getIncidentAge(issue.createdAt)}</span>
+                          ) : (
+                            <span>� {issue.location} • 🧠 {issue.category} • 👷 {getAnalystDisplayLabel(issue.assignedTo, usersData)}</span>
+                          )}
+                        </div>
+
+                        {/* 🔹 2 — Add Severity Dropdown in Incident Card */}
+                        {isL2 && (
+                          <select
+                            defaultValue={issue.urgency}
+                            onChange={(e) => adjustSeverity(issue.id, e.target.value)}
                             style={{
-                              background: "var(--danger)",
-                              color: "#fff",
-                              border: "none",
-                              padding: "6px 12px",
+                              marginTop: 6,
+                              padding: "4px 8px",
                               borderRadius: 4,
                               fontSize: 11,
-                              fontWeight: 600,
-                              cursor: "pointer",
-                              marginRight: 4
+                              border: "1px solid var(--glass-border)",
+                              background: "var(--glass-bg)",
+                              color: "var(--text-main)"
                             }}
                           >
-                            🚨 Confirm Threat
+                            <option value="low">Low</option>
+                            <option value="medium">Medium</option>
+                            <option value="high">High</option>
+                          </select>
+                        )}
+
+                        {/* 🔹 2 — Add Triage Action Buttons Inside Incident Card */}
+                        {isL2 && (
+                          <div style={{ marginTop: 8 }}>
+                            <button
+                              onClick={() => updateTriageStatus(issue.id, "in_review")}
+                              style={{
+                                background: "var(--secondary)",
+                                color: "#fff",
+                                border: "none",
+                                padding: "4px 8px",
+                                borderRadius: 4,
+                                fontSize: 10,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                                marginRight: 4
+                              }}
+                            >
+                              🔍 Mark In Review
+                            </button>
+
+                            <button
+                              onClick={() => updateTriageStatus(issue.id, "false_positive")}
+                              data-testid="mark-false-positive"
+                              style={{
+                                background: "var(--warning)",
+                                color: "#fff",
+                                border: "none",
+                                padding: "4px 8px",
+                                borderRadius: 4,
+                                fontSize: 10,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                                marginRight: 4
+                              }}
+                            >
+                              ❌ Mark False Positive
+                            </button>
+
+                            <button
+                              onClick={() => updateTriageStatus(issue.id, "confirmed_threat")}
+                              data-testid="confirm-threat"
+                              style={{
+                                background: "var(--danger)",
+                                color: "#fff",
+                                border: "none",
+                                padding: "4px 8px",
+                                borderRadius: 4,
+                                fontSize: 10,
+                                fontWeight: 600,
+                                cursor: "pointer"
+                              }}
+                            >
+                              🚨 Confirm Threat
+                            </button>
+                          </div>
+                        )}
+
+                        {/* 🔹 2 — Add Containment Button in Incident Card */}
+                        {isL2 && normalizeRole(issue.escalatedTo) === "soc_l2" && !issue.containmentRequested && (
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => requestContainment(issue.id)}
+                            style={{
+                              marginTop: 6,
+                              background: "var(--warning)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              fontWeight: 600,
+                              cursor: "pointer"
+                            }}
+                          >
+                            🛡️ Request IR Containment
                           </button>
                         )}
-                        
-                        {/* 🔹 STEP 10 — Add Quick Classification Buttons for SOC L1 */}
-                        <div style={{ marginTop: 8 }}>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Quick Classification:</div>
-                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                            <button 
-                              onClick={async () => {
-                                try {
-                                  console.log("Classifying as phishing:", issue.id);
-                                  await updateDoc(doc(db, "issues", issue.id), {
-                                    triageClassification: "phishing",
-                                    statusHistory: arrayUnion({
-                                      note: "Triage classification: phishing",
-                                      at: Timestamp.now()
-                                    }),
-                                    investigationHistory: arrayUnion({
-                                      action: "classified_as_phishing",
-                                      by: auth.currentUser?.uid,
-                                      at: Timestamp.now()
-                                    }),
-                                    updatedAt: serverTimestamp()
-                                  });
-                                  console.log("Phishing classification successful");
-                                } catch (error) {
-                                  console.error("Error classifying as phishing:", error);
-                                  alert("Error classifying incident: " + error.message);
-                                }
-                              }}
-                              style={{
-                                background: "#e3f2fd",
-                                color: "#1976d2",
-                                border: "1px solid #90caf9",
-                                padding: "4px 8px",
-                                borderRadius: 4,
-                                fontSize: 10,
-                                cursor: "pointer"
-                              }}
-                            >
-                              Likely Phishing
-                            </button>
-                            <button 
-                              onClick={async () => {
-                                try {
-                                  console.log("Classifying as malware:", issue.id);
-                                  await updateDoc(doc(db, "issues", issue.id), {
-                                    triageClassification: "malware",
-                                    statusHistory: arrayUnion({
-                                      note: "Triage classification: malware",
-                                      at: Timestamp.now()
-                                    }),
-                                    investigationHistory: arrayUnion({
-                                      action: "classified_as_malware",
-                                      by: auth.currentUser?.uid,
-                                      at: Timestamp.now()
-                                    }),
-                                    updatedAt: serverTimestamp()
-                                  });
-                                  console.log("Malware classification successful");
-                                } catch (error) {
-                                  console.error("Error classifying as malware:", error);
-                                  alert("Error classifying incident: " + error.message);
-                                }
-                              }}
-                              style={{
-                                background: "#fce4ec",
-                                color: "#c62828",
-                                border: "1px solid #f8bbd9",
-                                padding: "4px 8px",
-                                borderRadius: 4,
-                                fontSize: 10,
-                                cursor: "pointer"
-                              }}
-                            >
-                              Likely Malware
-                            </button>
-                            <button 
-                              onClick={async () => {
-                                try {
-                                  console.log("Classifying as network attack:", issue.id);
-                                  await updateDoc(doc(db, "issues", issue.id), {
-                                    triageClassification: "network_attack",
-                                    statusHistory: arrayUnion({
-                                      note: "Triage classification: network attack",
-                                      at: Timestamp.now()
-                                    }),
-                                    investigationHistory: arrayUnion({
-                                      action: "classified_as_network_attack",
-                                      by: auth.currentUser?.uid,
-                                      at: Timestamp.now()
-                                    }),
-                                    updatedAt: serverTimestamp()
-                                  });
-                                  console.log("Network attack classification successful");
-                                } catch (error) {
-                                  console.error("Error classifying as network attack:", error);
-                                  alert("Error classifying incident: " + error.message);
-                                }
-                              }}
-                              style={{
-                                background: "#fff3e0",
-                                color: "#f57c00",
-                                border: "1px solid #ffcc02",
-                                padding: "4px 8px",
-                                borderRadius: 4,
-                                fontSize: 10,
-                                cursor: "pointer"
-                              }}
-                            >
-                              Likely Network Attack
-                            </button>
-                            <button 
-                              onClick={async () => {
-                                try {
-                                  console.log("Classifying as suspicious:", issue.id);
-                                  await updateDoc(doc(db, "issues", issue.id), {
-                                    triageClassification: "suspicious",
-                                    statusHistory: arrayUnion({
-                                      note: "Triage classification: suspicious",
-                                      at: Timestamp.now()
-                                    }),
-                                    investigationHistory: arrayUnion({
-                                      action: "classified_as_suspicious",
-                                      by: auth.currentUser?.uid,
-                                      at: Timestamp.now()
-                                    }),
-                                    updatedAt: serverTimestamp()
-                                  });
-                                  console.log("Suspicious classification successful");
-                                } catch (error) {
-                                  console.error("Error classifying as suspicious:", error);
-                                  alert("Error classifying incident: " + error.message);
-                                }
-                              }}
-                              style={{
-                                background: "#f3e5f5",
-                                color: "#7b1fa2",
-                                border: "1px solid #ce93d8",
-                                padding: "4px 8px",
-                                borderRadius: 4,
-                                fontSize: 10,
-                                cursor: "pointer"
-                              }}
-                            >
-                              Suspicious
-                            </button>
+
+                        {/* 🔹 Withdraw Request Button */}
+                        {isL2 && normalizeRole(issue.escalatedTo) !== "soc_l2" && issue.approvalStatus === "pending" && (
+                          <button
+                            disabled={issue.locked === true}
+                            onClick={() => withdrawRequest(issue.id)}
+                            style={{
+                              marginTop: 6,
+                              background: "rgba(239,68,68,0.2)",
+                              color: "#fff",
+                              border: "1px solid rgba(239,68,68,0.3)",
+                              padding: "4px 8px",
+                              borderRadius: 4,
+                              fontSize: 10,
+                              fontWeight: 600,
+                              cursor: "pointer"
+                            }}
+                          >
+                            ↩️ Withdraw Request
+                          </button>
+                        )}
+
+                        {/* 🔹 Approval Status Badge */}
+                        {issue.approvalStatus && (
+                          <div style={{ marginTop: 4, fontSize: 11, fontWeight: 600 }}>
+                            {issue.approvalStatus === "approved" && (
+                              <span style={{ background: "#22c55e", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
+                                ✅ Approved
+                              </span>
+                            )}
+                            {issue.approvalStatus === "rejected" && (
+                              <span style={{ background: "#ef4444", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
+                                ❌ Rejected
+                              </span>
+                            )}
+                            {issue.approvalStatus === "pending" && (
+                              <span style={{ background: "#f59e0b", color: "#fff", padding: "2px 8px", borderRadius: 4 }}>
+                                ⏳ Pending Approval
+                              </span>
+                            )}
                           </div>
+                        )}
+                        <div style={{ marginTop: 4, fontSize: 12, color: getSlaDisplay(issue).color }}>
+                          {getSlaDisplay(issue).label}
+                        </div>
+
+                        {/* 🔹 STEP 3 — Add IR Containment Panel in Incident Card */}
+                        {isIR && (
+                          <div style={{ marginTop: 10, padding: 8, background: "rgba(0,0,0,0.05)", borderRadius: 4 }}>
+                            <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>Containment Actions</b>
+
+                            {/* Show manager decision if rejected or review_again */}
+                            {(issue.status === "containment_rejected" || issue.status === "containment_review_again") && issue.managerDecision && (
+                              <div style={{ marginTop: 4, padding: 4, background: "rgba(239,68,68,0.1)", borderRadius: 4, fontSize: 11 }}>
+                                <div style={{ color: "#ef4444", fontWeight: "bold" }}>
+                                  {issue.status === "containment_rejected" ? "❌ Action Rejected" : "⚠ Manager requested changes"}
+                                </div>
+                                <div style={{ color: "#aaa" }}>{issue.managerDecision.comment}</div>
+                              </div>
+                            )}
+
+                            {/* Show submit buttons when IR can submit action (in_progress or rejected only, not review_again) */}
+                            {(issue.status === "containment_in_progress" || issue.status === "containment_rejected") && (
+                              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => submitContainmentAction(issue.id, "block_ip", "Block malicious IP address")}
+                                  style={{
+                                    background: "var(--danger)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Submit Block IP
+                                </button>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => submitContainmentAction(issue.id, "patch_system", "Patch vulnerable system")}
+                                  style={{
+                                    background: "var(--warning)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Submit Patch System
+                                </button>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => submitContainmentAction(issue.id, "isolate_host", "Isolate compromised host")}
+                                  style={{
+                                    background: "var(--secondary)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Submit Isolate Host
+                                </button>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => submitContainmentAction(issue.id, "disable_account", "Disable compromised account")}
+                                  style={{
+                                    background: "var(--primary)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Submit Disable Account
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Show action buttons without submit for review_again state */}
+                            {issue.status === "containment_review_again" && (
+                              <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => updateContainmentAction(issue.id, "block_ip", "Block malicious IP address")}
+                                  style={{
+                                    background: "var(--danger)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Block IP
+                                </button>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => updateContainmentAction(issue.id, "patch_system", "Patch vulnerable system")}
+                                  style={{
+                                    background: "var(--warning)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Patch System
+                                </button>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => updateContainmentAction(issue.id, "isolate_host", "Isolate compromised host")}
+                                  style={{
+                                    background: "var(--secondary)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Isolate Host
+                                </button>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => updateContainmentAction(issue.id, "disable_account", "Disable compromised account")}
+                                  style={{
+                                    background: "var(--primary)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Disable Account
+                                </button>
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => submitContainmentAction(issue.id, issue.irAction?.type || "block_ip", issue.irAction?.details || "Updated action")}
+                                  style={{
+                                    background: "var(--success)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    opacity: issue.locked ? 0.5 : 1,
+                                    cursor: issue.locked ? "not-allowed" : "pointer"
+                                  }}
+                                >
+                                  Resubmit
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Show execute button when manager approved */}
+                            {issue.status === "containment_approved" && issue.irAction && (
+                              <div style={{ marginTop: 4, padding: 4, background: "rgba(34,197,94,0.1)", borderRadius: 4 }}>
+                                <div style={{ color: "#22c55e", fontWeight: "bold", fontSize: 11 }}>
+                                  ✅ Action Approved: {issue.irAction.type}
+                                </div>
+                                <div style={{ color: "#aaa", fontSize: 10 }}>{issue.irAction.details}</div>
+                              </div>
+                            )}
+
+                            {/* Show submitted status */}
+                            {issue.status === "containment_action_submitted" && (
+                              <div style={{ marginTop: 4, padding: 4, background: "rgba(245,158,11,0.1)", borderRadius: 4 }}>
+                                <div style={{ color: "#f59e0b", fontWeight: "bold", fontSize: 11 }}>
+                                  🟡 Action Submitted - Awaiting Manager Review
+                                </div>
+                                <div style={{ color: "#aaa", fontSize: 10 }}>{issue.irAction?.details}</div>
+                              </div>
+                            )}
+
+                            {/* Show executed status */}
+                            {issue.status === "containment_executed" && (
+                              <div style={{ marginTop: 4, padding: 4, background: "rgba(16,185,129,0.1)", borderRadius: 4 }}>
+                                <div style={{ color: "#10b981", fontWeight: "bold", fontSize: 11 }}>
+                                  ✅ Containment Executed Successfully
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* 🔹 Display IR Actions */}
+                        {issue.containmentActions && issue.containmentActions.length > 0 && (
+                          <div style={{ marginTop: 8, padding: 8, background: "rgba(0,255,0,0.05)", borderRadius: 4 }}>
+                            <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>Execution Log</b>
+                            {issue.containmentActions.map((action, idx) => (
+                              <div key={idx} style={{ fontSize: 11, color: "#aaa", marginTop: 2 }}>
+                                {action.action} by {action.performedBy} at {action.timestamp?.toDate?.()?.toLocaleString() || "Unknown"}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* 🔹 3 — Add Notes Panel Inside Each Live Incident Card */}
+                        {isL1 && (
+                          <textarea
+                            placeholder="Add investigation notes..."
+                            value={noteText}
+                            onChange={(e) => setNoteText(e.target.value)}
+                            style={{
+                              width: "100%",
+                              marginTop: 8,
+                              padding: 8,
+                              borderRadius: 4,
+                              border: "1px solid var(--glass-border)",
+                              background: "var(--glass-bg)",
+                              color: "var(--text-main)",
+                              fontSize: 12,
+                              minHeight: 60,
+                              resize: "vertical"
+                            }}
+                          />
+                        )}
+
+                        {isL1 && issue.status !== "resolved" && (
+                          <button
+                            onClick={() => addNote(issue.id)}
+                            data-testid="submit-note"
+                            style={{
+                              marginTop: 6,
+                              background: "var(--primary)",
+                              color: "#fff",
+                              border: "none",
+                              padding: "6px 12px",
+                              borderRadius: 4,
+                              fontSize: 11,
+                              fontWeight: 600,
+                              cursor: "pointer"
+                            }}
+                          >
+                            📝 Add Note
+                          </button>
+                        )}
+
+                        {/* 🔹 4 — Display Analyst Notes Below Timeline */}
+                        {issue.analystNotes?.length > 0 && (
+                          <div style={{ marginTop: 12, padding: 8, background: "rgba(0,0,0,0.1)", borderRadius: 4 }}>
+                            <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>📝 Analyst Notes</b>
+                            {issue.analystNotes.map((n, idx) => (
+                              <div key={idx} style={{
+                                fontSize: 11,
+                                color: "var(--text-muted)",
+                                marginBottom: 4,
+                                padding: 4,
+                                background: "rgba(255,255,255,0.05)",
+                                borderRadius: 3,
+                                borderLeft: "2px solid var(--primary)"
+                              }}>
+                                <div style={{ fontSize: 10, color: "var(--text-muted)", marginBottom: 2 }}>
+                                  {formatTimeAgo(tsToMillis(n.at))} • {getAnalystDisplayLabel(n.by, usersData)}
+                                </div>
+                                <div>{n.note}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* 🔹 6 — Display Timeline Inside Incident Card */}
+                        {issue.investigationHistory?.length > 0 && (
+                          <div style={{ marginTop: 8, padding: 8, background: "rgba(0,0,0,0.05)", borderRadius: 4 }}>
+                            <b style={{ fontSize: 12, color: "var(--text-main)", marginBottom: 4 }}>🕐 Investigation Timeline</b>
+                            {issue.investigationHistory.map((h, idx) => (
+                              <div key={idx} style={{
+                                fontSize: 12,
+                                color: "var(--text-muted)",
+                                marginBottom: 4,
+                                padding: 4,
+                                background: "rgba(255,255,255,0.03)",
+                                borderRadius: 3,
+                                borderLeft: "2px solid var(--secondary)"
+                              }}>
+                                <div style={{ fontSize: 10, color: "var(--text-muted)", marginBottom: 2 }}>
+                                  {h.action} at {new Date(h.at?.seconds * 1000).toLocaleTimeString()}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ textAlign: "right", marginLeft: 12 }}>
+                        <div style={{ fontSize: 12, fontWeight: 900, color: getSlaDisplay(issue).color }}>
+                          {getSlaDisplay(issue).label}
+                        </div>
+
+                        {/* 🔹 4 — Add Warning Label */}
+                        {slaWarning && (
+                          <span style={{
+                            display: "block",
+                            marginTop: 4,
+                            background: "#f57c00",
+                            color: "#fff",
+                            padding: "2px 6px",
+                            borderRadius: 12,
+                            fontSize: 10,
+                            fontWeight: 600
+                          }}>
+                            ⚠ SLA Near Breach
+                          </span>
+                        )}
+                        <div style={{ fontSize: 11, opacity: 0.7, marginTop: 4, color: "var(--text-muted)" }}>
+                          {formatTimeAgo(tsToMillis(issue.createdAt))}
+                        </div>
+
+                        {/* 🔹 3 — Display Current Triage Status */}
+                        <div style={{ marginTop: 4 }}>
+                          <span style={{
+                            background: issue.triageStatus === "confirmed_threat" ? "var(--danger)" :
+                              issue.triageStatus === "false_positive" ? "var(--warning)" :
+                                issue.triageStatus === "in_review" ? "var(--secondary)" : "var(--primary)",
+                            color: "#fff",
+                            padding: "2px 6px",
+                            borderRadius: 12,
+                            fontSize: 10,
+                            fontWeight: 600
+                          }}>
+                            {issue.triageStatus || "pending"}
+                          </span>
+
+                          {/* 🔹 5 — Add Read-Only Label For Other Teams */}
+                          {!isL1 && (
+                            <span style={{
+                              marginLeft: 8,
+                              background: "#455a64",
+                              color: "#fff",
+                              padding: "2px 6px",
+                              borderRadius: 12,
+                              fontSize: 10,
+                              fontWeight: 600
+                            }}>
+                              Investigation Restricted
+                            </span>
+                          )}
+
+                          {/* 🔹 STEP 4 — Show Containment Completed Label */}
+                          {issue.containmentActionTaken && (
+                            <span style={{
+                              marginLeft: 8,
+                              background: "#2e7d32",
+                              color: "#fff",
+                              padding: "2px 6px",
+                              borderRadius: 12,
+                              fontSize: 10,
+                              fontWeight: 600
+                            }}>
+                              Contained: {issue.containmentActionTaken}
+                            </span>
+                          )}
+
+                          {/* 🔹 STEP 2 — Show Manager Review Label */}
+                          {issue.readyForManagerReview && (
+                            <span style={{
+                              marginLeft: 8,
+                              background: "#1976d2",
+                              color: "#fff",
+                              padding: "2px 6px",
+                              borderRadius: 12,
+                              fontSize: 10,
+                              fontWeight: 600
+                            }}>
+                              Awaiting Manager Review
+                            </span>
+                          )}
+                        </div>
+
+                        {/* 🔹 STEP 5: DYNAMIC INCIDENT ACTIONS */}
+                        <div style={{ display: "flex", gap: 6, marginTop: 8, flexDirection: "column" }}>
+                          {/* Claim button for unassigned incidents and old staff assignments */}
+                          {(!issue.assignedTo || (issue.assignedTo && ["soc_network", "soc_endpoint", "soc_email", "soc_identity", "soc_l1", "soc_l2", "ir", "threat_hunter", "forensics", "cloud_security", "network_security", "soc_netw"].includes(issue.assignedTo))) && issue.status === "open" && issue.status !== "resolved" && (
+                            <button
+                              disabled={issue.locked === true}
+                              onClick={() => {
+                                // BUG FIX #10: also update status to "assigned" when claiming
+                                updateDoc(doc(db, "issues", issue.id), {
+                                  assignedTo: auth.currentUser?.uid,
+                                  assignedAt: serverTimestamp(),
+                                  status: "assigned",   // BUG FIX: was missing, incident stayed "open"
+                                  statusHistory: arrayUnion({
+                                    status: "assigned",
+                                    at: Timestamp.now(),
+                                    note: `Claimed by ${auth.currentUser?.email}`
+                                  }),
+                                  updatedAt: serverTimestamp()
+                                });
+                              }}
+                              style={{
+                                background: "var(--success)",
+                                color: "#fff",
+                                border: "none",
+                                padding: "6px 12px",
+                                borderRadius: 4,
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                                marginBottom: 4
+                              }}
+                            >
+                              🎯 Claim Incident
+                            </button>
+                          )}
+
+                          {issue.status === "open" && issue.status !== "resolved" && (
+                            <button
+                              disabled={issue.locked === true}
+                              onClick={() => updateStatus(issue, "in_progress")}
+                              style={{
+                                background: "var(--primary)",
+                                color: "#fff",
+                                border: "none",
+                                padding: "6px 12px",
+                                borderRadius: 4,
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                                marginBottom: 4
+                              }}
+                            >
+                              ▶ Start Investigation
+                            </button>
+                          )}
+
+                          {/* 🔹 STEP 6 — Add Escalate Button in Incident Card */}
+                          {isL1 && !issue.escalated && issue.status !== "resolved" && issue.triageStatus === "confirmed_threat" && (
+                            <button
+                              disabled={issue.locked === true}
+                              onClick={() => escalateIncident(issue.id)}
+                              data-testid="escalate-l2"
+                              style={{
+                                background: "var(--warning)",
+                                color: "#fff",
+                                border: "none",
+                                padding: "4px 8px",
+                                borderRadius: 4,
+                                fontSize: 10,
+                                fontWeight: 600,
+                                cursor: "pointer",
+                                marginBottom: 4
+                              }}
+                            >
+                              ⚡ Escalate to L2
+                            </button>
+                          )}
+
+
+
+                          {isL1 && (
+                            <div style={{ marginTop: 8 }}>
+                              <button
+                                onClick={() => startTriage(issue.id)}
+                                data-testid="start-triage"
+                                style={{
+                                  background: "var(--primary)",
+                                  color: "#fff",
+                                  border: "none",
+                                  padding: "6px 12px",
+                                  borderRadius: 4,
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                  marginRight: 4
+                                }}
+                              >
+                                📋 Start Triage
+                              </button>
+                              <button
+                                onClick={() => updateTriageStatus(issue.id, "false_positive")}
+                                style={{
+                                  background: "var(--secondary)",
+                                  color: "#fff",
+                                  border: "none",
+                                  padding: "6px 12px",
+                                  borderRadius: 4,
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                  marginRight: 4
+                                }}
+                              >
+                                ✅ Mark False Positive
+                              </button>
+                              {issue.status === "in_progress" && issue.triageStatus !== "confirmed_threat" && (
+                                <button
+                                  disabled={issue.locked === true}
+                                  onClick={() => updateTriageStatus(issue.id, "confirmed_threat")}
+                                  style={{
+                                    background: "var(--danger)",
+                                    color: "#fff",
+                                    border: "none",
+                                    padding: "6px 12px",
+                                    borderRadius: 4,
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    cursor: "pointer",
+                                    marginRight: 4
+                                  }}
+                                >
+                                  🚨 Confirm Threat
+                                </button>
+                              )}
+
+                              {/* 🔹 STEP 10 — Add Quick Classification Buttons for SOC L1 */}
+                              <div style={{ marginTop: 8 }}>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)", marginBottom: 4 }}>Quick Classification:</div>
+                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                                  <button
+                                    onClick={async () => {
+                                      try {
+                                        console.log("Classifying as phishing:", issue.id);
+                                        await updateDoc(doc(db, "issues", issue.id), {
+                                          triageClassification: "phishing",
+                                          statusHistory: arrayUnion({
+                                            note: "Triage classification: phishing",
+                                            at: Timestamp.now()
+                                          }),
+                                          investigationHistory: arrayUnion({
+                                            action: "classified_as_phishing",
+                                            by: auth.currentUser?.uid,
+                                            at: Timestamp.now()
+                                          }),
+                                          updatedAt: serverTimestamp()
+                                        });
+                                        console.log("Phishing classification successful");
+                                      } catch (error) {
+                                        console.error("Error classifying as phishing:", error);
+                                        alert("Error classifying incident: " + error.message);
+                                      }
+                                    }}
+                                    style={{
+                                      background: "#e3f2fd",
+                                      color: "#1976d2",
+                                      border: "1px solid #90caf9",
+                                      padding: "4px 8px",
+                                      borderRadius: 4,
+                                      fontSize: 10,
+                                      cursor: "pointer"
+                                    }}
+                                  >
+                                    Likely Phishing
+                                  </button>
+                                  <button
+                                    onClick={async () => {
+                                      try {
+                                        console.log("Classifying as malware:", issue.id);
+                                        await updateDoc(doc(db, "issues", issue.id), {
+                                          triageClassification: "malware",
+                                          statusHistory: arrayUnion({
+                                            note: "Triage classification: malware",
+                                            at: Timestamp.now()
+                                          }),
+                                          investigationHistory: arrayUnion({
+                                            action: "classified_as_malware",
+                                            by: auth.currentUser?.uid,
+                                            at: Timestamp.now()
+                                          }),
+                                          updatedAt: serverTimestamp()
+                                        });
+                                        console.log("Malware classification successful");
+                                      } catch (error) {
+                                        console.error("Error classifying as malware:", error);
+                                        alert("Error classifying incident: " + error.message);
+                                      }
+                                    }}
+                                    style={{
+                                      background: "#fce4ec",
+                                      color: "#c62828",
+                                      border: "1px solid #f8bbd9",
+                                      padding: "4px 8px",
+                                      borderRadius: 4,
+                                      fontSize: 10,
+                                      cursor: "pointer"
+                                    }}
+                                  >
+                                    Likely Malware
+                                  </button>
+                                  <button
+                                    onClick={async () => {
+                                      try {
+                                        console.log("Classifying as network attack:", issue.id);
+                                        await updateDoc(doc(db, "issues", issue.id), {
+                                          triageClassification: "network_attack",
+                                          statusHistory: arrayUnion({
+                                            note: "Triage classification: network attack",
+                                            at: Timestamp.now()
+                                          }),
+                                          investigationHistory: arrayUnion({
+                                            action: "classified_as_network_attack",
+                                            by: auth.currentUser?.uid,
+                                            at: Timestamp.now()
+                                          }),
+                                          updatedAt: serverTimestamp()
+                                        });
+                                        console.log("Network attack classification successful");
+                                      } catch (error) {
+                                        console.error("Error classifying as network attack:", error);
+                                        alert("Error classifying incident: " + error.message);
+                                      }
+                                    }}
+                                    style={{
+                                      background: "#fff3e0",
+                                      color: "#f57c00",
+                                      border: "1px solid #ffcc02",
+                                      padding: "4px 8px",
+                                      borderRadius: 4,
+                                      fontSize: 10,
+                                      cursor: "pointer"
+                                    }}
+                                  >
+                                    Likely Network Attack
+                                  </button>
+                                  <button
+                                    onClick={async () => {
+                                      try {
+                                        console.log("Classifying as suspicious:", issue.id);
+                                        await updateDoc(doc(db, "issues", issue.id), {
+                                          triageClassification: "suspicious",
+                                          statusHistory: arrayUnion({
+                                            note: "Triage classification: suspicious",
+                                            at: Timestamp.now()
+                                          }),
+                                          investigationHistory: arrayUnion({
+                                            action: "classified_as_suspicious",
+                                            by: auth.currentUser?.uid,
+                                            at: Timestamp.now()
+                                          }),
+                                          updatedAt: serverTimestamp()
+                                        });
+                                        console.log("Suspicious classification successful");
+                                      } catch (error) {
+                                        console.error("Error classifying as suspicious:", error);
+                                        alert("Error classifying incident: " + error.message);
+                                      }
+                                    }}
+                                    style={{
+                                      background: "#f3e5f5",
+                                      color: "#7b1fa2",
+                                      border: "1px solid #ce93d8",
+                                      padding: "4px 8px",
+                                      borderRadius: 4,
+                                      fontSize: 10,
+                                      cursor: "pointer"
+                                    }}
+                                  >
+                                    Suspicious
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+
+
+                          {canReassign && (
+                            <select
+                              defaultValue=""
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                if (v) reassignIssue(issue, v);
+                              }}
+                              style={{
+                                padding: "4px 8px",
+                                borderRadius: 4,
+                                fontSize: 11,
+                                border: "1px solid var(--glass-border)",
+                                background: "var(--glass-bg)",
+                                color: "var(--text-main)",
+                                marginBottom: 4
+                              }}
+                            >
+                              <option value="">Reassign to...</option>
+                              {generateUserOptions(usersData, analystLevel).map(userOption => (
+                                <option key={userOption.value} value={userOption.value}>
+                                  {userOption.label}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                         </div>
                       </div>
-                    )}
-                    
-                    
-                    
-                    {canReassign && (
-                      <select
-                        defaultValue=""
-                        onChange={(e) => {
-                          const v = e.target.value;
-                          if (v) reassignIssue(issue, v);
-                        }}
-                        style={{
-                          padding: "4px 8px",
-                          borderRadius: 4,
-                          fontSize: 11,
-                          border: "1px solid var(--glass-border)",
-                          background: "var(--glass-bg)",
-                          color: "var(--text-main)",
-                          marginBottom: 4
-                        }}
-                      >
-                        <option value="">Reassign to...</option>
-                        {generateUserOptions(usersData, analystLevel).map(userOption => (
-                          <option key={userOption.value} value={userOption.value}>
-                            {userOption.label}
-                          </option>
-                        ))}
-                      </select>
-                    )}
+                    </div>
                   </div>
-                </div>
-              </div>
-            </div>
-            );
-            });
-          })()}
+                );
+              });
+            })()}
+          </div>
         </div>
       </div>
-    </div>
     </AnalystDashboardErrorBoundary>
   );
 }

@@ -13,6 +13,9 @@
 import { getAuth } from "firebase/auth";
 import { doc, updateDoc, arrayUnion, serverTimestamp, getDoc, deleteDoc, collection, addDoc } from "firebase/firestore";
 import { app, db } from "../firebase";
+import { isValidTransition } from "./incidentStateGuard";
+import { getVisibleToForStatus } from "./roleNormalization";
+import { normalizeRole, normalizeIncidentParty } from "./normalizeRole";
 
 // Get the Firebase auth instance
 const auth = getAuth(app);
@@ -46,7 +49,7 @@ export async function callEscalateIncident(incidentId) {
     escalationRequested: true,
     escalationRequestedBy: user.uid,
     escalationRequestedAt: serverTimestamp(),
-    visibleTo: ["soc_l1", "soc_l2"],
+    visibleTo: getVisibleToForStatus("escalation_requested"),
     statusHistory: arrayUnion({
       status: "escalation_requested",
       note: "Escalated to SOC L2",
@@ -84,7 +87,7 @@ export async function callApproveEscalation(incidentId) {
     escalationApprovedAt: serverTimestamp(),
     assignedTo: "ir",
     assignedAt: serverTimestamp(),
-    visibleTo: ["soc_l2", "soc_manager", "ir"],
+    visibleTo: getVisibleToForStatus("escalation_approved"),
     escalatedTo: "ir",
     locked: false,
     statusHistory: arrayUnion({
@@ -178,6 +181,7 @@ export async function callApproveContainment(incidentId) {
     containmentApprovedBy: user.uid,
     containmentApprovedAt: serverTimestamp(),
     readyForManagerReview: false,
+    visibleTo: getVisibleToForStatus("resolved"),
     statusHistory: arrayUnion({
       status: "resolved",
       note: "Containment approved and incident resolved by SOC Manager",
@@ -250,8 +254,20 @@ export async function callUpdateIncidentStatus(incidentId, nextStatus, note = ""
   if (!user) throw new Error("User not authenticated");
 
   const incidentRef = doc(db, "issues", incidentId);
+  const incidentSnap = await getDoc(incidentRef);
+  if (!incidentSnap.exists()) throw new Error("Incident not found");
+
+  const incident = incidentSnap.data();
+  const currentStatus = incident.status;
+
+  // Validate transition before writing
+  if (currentStatus && !isValidTransition(currentStatus, nextStatus)) {
+    throw new Error(`Invalid transition: ${currentStatus} → ${nextStatus}`);
+  }
+
   const updateData = {
     status: nextStatus,
+    visibleTo: getVisibleToForStatus(nextStatus),
     statusHistory: arrayUnion({
       status: nextStatus,
       note: note || `Status updated to ${nextStatus}`,
@@ -307,7 +323,7 @@ export async function callGovernanceAction(incidentId, actionType, payload = {})
 
   switch (actionType) {
     case "TRANSFER_OWNERSHIP":
-      updateData.assignedTo = payload.newAssignedTo;
+      updateData.assignedTo = normalizeIncidentParty(payload.newAssignedTo) || payload.newAssignedTo;
       updateData.assignedAt = serverTimestamp();
       updateData.ownershipTransferred = true;
       updateData.transferBy = user.uid;

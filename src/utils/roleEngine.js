@@ -10,6 +10,8 @@
  * ======================================================================
  */
 
+import { normalizeRole } from "./normalizeRole";
+
 /* ---------- ROLE HIERARCHY ---------- */
 
 export const ROLE_HIERARCHY = Object.freeze({
@@ -19,7 +21,6 @@ export const ROLE_HIERARCHY = Object.freeze({
   threat_hunter:  { level: 60,  label: "Threat Hunter",        icon: "🔍" },
   soc_l2:         { level: 40,  label: "SOC Analyst L2",       icon: "🔬" },
   soc_l1:         { level: 30,  label: "SOC Analyst L1",       icon: "📡" },
-  analyst:        { level: 20,  label: "Analyst",              icon: "📊" },
   student:        { level: 10,  label: "Student",              icon: "🎓" },
 });
 
@@ -97,7 +98,9 @@ const PERMISSION_MATRIX = Object.freeze({
  * @returns {boolean}
  */
 export function hasPermission(role, permission) {
-  const roleData = ROLE_HIERARCHY[role];
+  // Normalize role before lookup (handles legacy aliases)
+  const canonical = normalizeRole(role) || role;
+  const roleData = ROLE_HIERARCHY[canonical];
   if (!roleData) return false;
 
   const requiredLevel = PERMISSION_MATRIX[permission];
@@ -116,7 +119,8 @@ export function hasPermission(role, permission) {
  * @returns {string[]}
  */
 export function getPermissions(role) {
-  const roleData = ROLE_HIERARCHY[role];
+  const canonical = normalizeRole(role) || role;
+  const roleData = ROLE_HIERARCHY[canonical];
   if (!roleData) return [];
 
   return Object.entries(PERMISSION_MATRIX)
@@ -131,7 +135,8 @@ export function getPermissions(role) {
  * @returns {{ label: string, icon: string, level: number }}
  */
 export function getRoleInfo(role) {
-  return ROLE_HIERARCHY[role] || { label: role, icon: "❓", level: 0 };
+  const canonical = normalizeRole(role) || role;
+  return ROLE_HIERARCHY[canonical] || { label: role, icon: "❓", level: 0 };
 }
 
 /**

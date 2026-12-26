@@ -165,7 +165,7 @@ function urgencyPill(urg) {
 const STAFF_OPTIONS = [
   { value: "soc_l1", label: "SOC Analyst L1" },
   { value: "soc_l2", label: "SOC Analyst L2" },
-  { value: "incident_response", label: "Incident Response Team" },
+  { value: "ir", label: "Incident Response Team" },
   { value: "threat_hunter", label: "Threat Hunter" },
   { value: "forensics", label: "Digital Forensics" },
   { value: "cloud_security", label: "Cloud Security Team" },

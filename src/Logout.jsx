@@ -4,7 +4,7 @@ import { auth } from "./firebase";
 export default function Logout() {
   const handleLogout = async () => {
     await signOut(auth);
-    window.location.reload(); // simplest reset for now
+    // AuthProvider.onAuthStateChanged detects sign-out and renders Login
   };
 
   return (

@@ -1,6 +1,8 @@
 // Incident State Machine Guard for SOC Platform
 // Prevents illegal workflow transitions
 
+import { normalizeRole } from "./normalizeRole";
+
 // ─── COMPLETE INCIDENT LIFECYCLE ───────────────────────────────────────────
 // open → in_progress → confirmed_threat → escalation_pending
 //       ↓                                         ↓
@@ -241,7 +243,18 @@ export function canPerformAction(userRole, currentStatus, action) {
     }
   };
 
-  const permissions = rolePermissions[userRole];
+  // Normalize the incoming role to a canonical form, then map to lookup key
+  const canonical = normalizeRole(userRole) || userRole;
+  const roleKeyMap = {
+    soc_l1: "soc_l1",
+    soc_l2: "soc_l2",
+    soc_manager: "MANAGER",
+    ir: "IR",
+    admin: "MANAGER",  // Admin has manager-level permissions
+  };
+  const lookupKey = roleKeyMap[canonical] || userRole;
+
+  const permissions = rolePermissions[lookupKey];
   if (!permissions) return false;
 
   if (!permissions.allowedActions.includes(action)) return false;

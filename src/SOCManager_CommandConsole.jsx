@@ -237,7 +237,7 @@ function urgencyPill(urg) {
 const STAFF_OPTIONS = [
   { value: "soc_l1", label: "SOC Analyst L1" },
   { value: "soc_l2", label: "SOC Analyst L2" },
-  { value: "incident_response", label: "Incident Response Team" },
+  { value: "ir", label: "Incident Response Team" },
   { value: "threat_hunter", label: "Threat Hunter" },
   { value: "forensics", label: "Digital Forensics" },
   { value: "cloud_security", label: "Cloud Security Team" },
@@ -526,7 +526,7 @@ export default function SOCManager_CommandConsole() {
   const navigate = useNavigate();
   const [issues, setIssues] = useState([]);
   const [currentUser, setCurrentUser] = useState(null);
-  const [userRole, setUserRole] = useState("analyst");
+  const [userRole, setUserRole] = useState("soc_l1");
   const [users, setUsers] = useState({});
 
   // ✅ Live refresh tick
@@ -625,7 +625,7 @@ export default function SOCManager_CommandConsole() {
         } else {
           const userData = userDoc.data();
           console.log("👤 CommandConsole - User role fetched:", { uid: currentUser.uid, role: userData.role });
-          setUserRole(userData.role || "analyst");
+          setUserRole(normalizeRole(userData.role) || "soc_l1");
         }
       } catch (error) {
         console.error("Error fetching user role:", error);
