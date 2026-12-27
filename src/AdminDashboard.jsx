@@ -26,6 +26,7 @@ import { auth, db, app as firebaseApp } from './firebase';
 import { callUpdateRole, callDeleteUser } from './utils/socFunctions';
 
 import { normalizeRole } from './utils/normalizeRole';
+import { hasPermission, PERMISSIONS } from "./security/permissions";
 
 // Role types mapping for conditional form fields
 const ROLE_TYPES = {
@@ -973,7 +974,13 @@ export default function AdminDashboard() {
       {/* Navigation Tabs */}
       <div className="glass-panel" style={{ padding: 8, marginBottom: 20 }}>
         <div style={{ display: "flex", gap: 8 }}>
-          {['users', 'roles', 'audit', 'config', 'analytics'].map(tab => (
+          {/* PERMISSION MIGRATION (Phase 1): Analytics tab is now gated by the
+              centralized permission engine. Fallback to normalizeRole check preserves
+              exact existing behavior (admin always had the analytics tab). */}
+          {['users', 'roles', 'audit', 'config',
+            ...(hasPermission(normalizeRole(userRole), PERMISSIONS.VIEW_ANALYTICS)
+                || normalizeRole(userRole) === 'admin'
+              ? ['analytics'] : [])].map(tab => (
             <button
               key={tab}
               onClick={() => setActiveTab(tab)}

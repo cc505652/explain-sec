@@ -17,6 +17,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { app, auth, db } from "./firebase";
+import { normalizeRole } from "./utils/normalizeRole";
 import {
   callUpdateIncidentStatus,
   callEscalateIncident,
