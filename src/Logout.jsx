@@ -1,10 +1,21 @@
 import { signOut } from "firebase/auth";
 import { auth } from "./firebase";
+import { logSecurityEvent, AUDIT_ACTIONS } from "./security/auditEngine";
 
 export default function Logout() {
   const handleLogout = async () => {
+    // Capture actor info before signOut clears auth.currentUser
+    const actorId = auth.currentUser?.uid || "unknown";
+
     await signOut(auth);
     // AuthProvider.onAuthStateChanged detects sign-out and renders Login
+
+    // ── Audit: logout (fire-and-forget) ──
+    logSecurityEvent({
+      actorId: actorId,
+      actorRole: "unknown",
+      action: AUDIT_ACTIONS.LOGOUT,
+    });
   };
 
   return (

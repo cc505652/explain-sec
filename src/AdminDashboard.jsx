@@ -25,8 +25,9 @@ import { getAuth } from "firebase/auth";
 import { auth, db, app as firebaseApp } from './firebase';
 import { callUpdateRole, callDeleteUser } from './utils/socFunctions';
 
-import { normalizeRole } from './utils/normalizeRole';
+import { normalizeRole, isVisibleToRole } from "./utils/roleNormalization";
 import { hasPermission, PERMISSIONS } from "./security/permissions";
+import { logSecurityEvent, AUDIT_ACTIONS, mapLegacyAction } from "./security/auditEngine";
 
 // Role types mapping for conditional form fields
 const ROLE_TYPES = {
@@ -417,6 +418,15 @@ export default function AdminDashboard() {
         setUserRole(userData.role);
         setIsAuthorized(true);
 
+        // ── Audit: dashboard access (fire-and-forget) ──
+        logSecurityEvent({
+          actorId: currentUser.uid,
+          actorRole: normalizeRole(userData.role) || "unknown",
+          action: AUDIT_ACTIONS.DASHBOARD_ACCESS,
+          targetType: "dashboard",
+          metadata: { dashboard: "admin" },
+        });
+
         // Load all dashboard data
         await loadDashboardData();
 
@@ -605,9 +615,22 @@ export default function AdminDashboard() {
   // (create: false, update: false, delete: false — unconditional).
   // Real audit entries are written server-side by Cloud Functions via Admin SDK.
   // This is now a console-only log for debugging; the actual audit trail comes from CFs.
+  //
+  // AUDIT ENGINE BRIDGE: Also routes through the centralized logSecurityEvent().
+  // The bridge maps legacy action strings to AUDIT_ACTIONS constants.
   const logAuditAction = async (action, targetUser = null) => {
     console.log(`📋 [AUDIT] ${action}`, { performedBy: auth.currentUser?.uid, targetUser });
     // Note: audit_logs collection is immutable from client. Cloud Functions handle real audit writes.
+
+    // ── Bridge to centralized audit engine (fire-and-forget) ──
+    logSecurityEvent({
+      actorId: auth.currentUser?.uid || "unknown",
+      actorRole: normalizeRole(userRole) || "unknown",
+      action: mapLegacyAction(action),
+      targetId: targetUser || null,
+      targetType: "user",
+      metadata: { legacyAction: action },
+    });
   };
 
   const showToast = (message) => {

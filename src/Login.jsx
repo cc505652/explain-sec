@@ -2,6 +2,7 @@
 import React, { useState } from 'react';
 import { signInWithEmailAndPassword } from "firebase/auth";
 import { auth } from "./firebase";
+import { logSecurityEvent, AUDIT_ACTIONS, AUDIT_STATUS } from "./security/auditEngine";
 
 const Login = ({ onLoginSuccess }) => {
   const [email, setEmail] = useState('');
@@ -36,6 +37,14 @@ const Login = ({ onLoginSuccess }) => {
       const userCredential = await signInWithEmailAndPassword(auth, account.email, account.password);
       console.log(`✅ Quick login as ${role}:`, userCredential.user.email);
 
+      // ── Audit: login success (fire-and-forget) ──
+      logSecurityEvent({
+        actorId: userCredential.user.uid,
+        actorRole: role,
+        action: AUDIT_ACTIONS.LOGIN_SUCCESS,
+        metadata: { email: account.email, method: "quick_login" },
+      });
+
       setEmail('');
       setPassword('');
       if (onLoginSuccess) {
@@ -44,6 +53,15 @@ const Login = ({ onLoginSuccess }) => {
       // Auth state change is detected by AuthProvider.onAuthStateChanged
     } catch (err) {
       console.error(`Quick login failed for ${role}:`, err.code, err.message);
+
+      // ── Audit: login failure (fire-and-forget) ──
+      logSecurityEvent({
+        actorId: account.email,
+        actorRole: role,
+        action: AUDIT_ACTIONS.LOGIN_FAILED,
+        status: AUDIT_STATUS.FAILURE,
+        metadata: { email: account.email, method: "quick_login", errorCode: err.code },
+      });
       if (err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
         setError(`Login failed for ${account.email}. Check that the password is correct.`);
       } else if (err.code === 'auth/user-not-found') {
@@ -66,6 +84,14 @@ const Login = ({ onLoginSuccess }) => {
       const userCredential = await signInWithEmailAndPassword(auth, email, password);
       console.log("Logged in as:", userCredential.user.email);
 
+      // ── Audit: login success (fire-and-forget) ──
+      logSecurityEvent({
+        actorId: userCredential.user.uid,
+        actorRole: "unknown",
+        action: AUDIT_ACTIONS.LOGIN_SUCCESS,
+        metadata: { email: userCredential.user.email, method: "form" },
+      });
+
       // 2. Clear inputs
       setEmail('');
       setPassword('');
@@ -79,6 +105,15 @@ const Login = ({ onLoginSuccess }) => {
 
     } catch (err) {
       console.error("Login Error:", err.message);
+
+      // ── Audit: login failure (fire-and-forget) ──
+      logSecurityEvent({
+        actorId: email || "unknown",
+        actorRole: "unknown",
+        action: AUDIT_ACTIONS.LOGIN_FAILED,
+        status: AUDIT_STATUS.FAILURE,
+        metadata: { email, method: "form", error: err.message },
+      });
       // Show a friendly error message
       setError("Invalid Email or Password. Please try again.");
     } finally {
