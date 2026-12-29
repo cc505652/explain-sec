@@ -1,21 +1,14 @@
 node_modules/
+.env
 dist/
 build/
 .next/
 coverage/
-.env
-.env.*
-!.env.example
+*.log
 
-# README files
-README*
-
-# Generated reports and test artifacts
+# Playwright
 /test-results/
 /playwright-report/
 /blob-report/
 /playwright/.cache/
 /playwright/.auth/
-lint_output.txt
-lint-compact.txt
-*.log
