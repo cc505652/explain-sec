@@ -401,11 +401,12 @@ export default function AdminDashboard() {
         if (!isAdmin) {
           console.error('Access denied: User does not have admin privileges');
           // Redirect to appropriate dashboard based on role
-          if (userData.role === 'soc_manager') {
+          const normalizedRole = normalizeRole(userData.role);
+          if (normalizedRole === 'soc_manager') {
             navigate('/soc-manager');
-          } else if (userData.role === 'analyst') {
+          } else if (normalizedRole === 'soc_l1' || normalizedRole === 'soc_l2' || normalizedRole === 'ir') {
             navigate('/');
-          } else if (userData.role === 'student') {
+          } else if (normalizedRole === 'student') {
             navigate('/');
           } else {
             // For other roles like 'ir', 'threat_hunter', etc., redirect to main dashboard
@@ -1073,8 +1074,8 @@ export default function AdminDashboard() {
                     <td style={{ padding: '16px', color: "var(--text-muted)" }}>{user.email || "N/A"}</td>
                     <td style={{ padding: '16px' }}>
                       <span style={{
-                        background: user.role === 'admin' ? 'var(--danger)' :
-                          user.role === 'soc_manager' ? 'var(--warning)' : 'var(--primary)',
+                        background: normalizeRole(user.role) === 'admin' ? 'var(--danger)' :
+                          normalizeRole(user.role) === 'soc_manager' ? 'var(--warning)' : 'var(--primary)',
                         color: '#fff',
                         padding: '4px 8px',
                         borderRadius: 6,

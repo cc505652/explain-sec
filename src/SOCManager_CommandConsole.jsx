@@ -300,7 +300,7 @@ function generateUserOptions(usersData, currentUserRole) {
   
   Object.entries(usersData).forEach(([uid, userData]) => {
     // Only show users that can be assigned (not admins unless current user is admin)
-    if (userData.role === 'admin' && currentUserRole !== 'admin') return;
+    if (normalizeRole(userData.role) === 'admin' && normalizeRole(currentUserRole) !== 'admin') return;
     
     let displayName = userData.displayName || userData.email || "Unknown User";
     
@@ -697,7 +697,7 @@ export default function SOCManager_CommandConsole() {
     try {
       // Find analysts with matching skills
       const availableAnalysts = Object.entries(users).filter(([uid, userData]) => {
-        return userData.role === "analyst" && 
+        return normalizeRole(userData.role) === "soc_l1" &&
                userData.skills?.includes(issue.category);
       });
       
@@ -815,8 +815,8 @@ export default function SOCManager_CommandConsole() {
     
     // 🔹 STEP 2 — Replace With Safe Admin Check
     const isAdmin =
-      userRole === "admin" ||
-      userRole?.role === "admin";
+      normalizeRole(userRole) === "admin" ||
+      normalizeRole(userRole?.role) === "admin";
     
     if (!isAdmin) {
       alert("You don't have permission to archive incidents.");
@@ -1331,7 +1331,7 @@ ${Object.entries(stats.byUrgency).length
       )}
 
       {/* 🚀 NEW INTELLIGENCE PANELS */}
-      {userRole === 'admin' || userRole === 'soc_manager' ? (
+      {normalizeRole(userRole) === 'admin' || normalizeRole(userRole) === 'soc_manager' ? (
         <>
           {/* ANALYST FATIGUE INDEX */}
           <div className="glass-panel" style={{ padding: 20, marginBottom: 16 }}>

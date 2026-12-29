@@ -16,7 +16,9 @@
 // SETUP: Get Firestore references (assumes Firebase SDK is loaded)
 // ─────────────────────────────────────────────────────────────────────────────
 import { doc, updateDoc, addDoc, collection, setDoc } from "firebase/firestore";
-import { db, auth } from "../firebase";
+import { doc, getDoc } from "firebase/firestore";
+import { auth, db } from "../firebase";
+import { normalizeRole } from "./roleNormalization";
 import { app } from "../firebase";
 
 // Base URL for Cloud Functions in asia-south1 region
@@ -182,7 +184,7 @@ async function verify_noAnalystProfileCreation() {
   if (snap.exists()) {
     const data = snap.data();
     console.log("User profile:", { role: data.role, team: data.team });
-    if (data.role === "analyst" && data.team === "soc_l1") {
+    if (normalizeRole(data.role) === "soc_l1" && normalizeRole(data.team) === "soc_l1") {
       console.error("❌ Profile was auto-upgraded to analyst — VULN-02 NOT FIXED");
     } else {
       console.log("✅ Profile role:", data.role, "— AnalystDashboard did not upgrade role");

@@ -27,6 +27,7 @@ export default function Logout() {
     }}>
       <button 
         onClick={handleLogout} 
+        data-testid="logout-button"
         className="btn-primary" 
         style={{ 
           width: 'auto', 

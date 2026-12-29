@@ -38,6 +38,7 @@ export const INCIDENT_TRANSITIONS = {
     "open",
     "false_positive",
     "escalation_pending",
+    "escalation_requested",
     "confirmed_threat"
   ],
 
@@ -46,6 +47,7 @@ export const INCIDENT_TRANSITIONS = {
     "false_positive",
     "assigned",
     "escalation_pending",
+    "escalation_requested",
     "containment_pending"
   ],
 
@@ -107,6 +109,12 @@ export const INCIDENT_TRANSITIONS = {
     "in_progress"                // Re-investigate if containment insufficient
   ],
 
+  // NEW: Manager-approved final state (no execution step)
+  containment_completed: [
+    "resolved",
+    "in_progress"                // Re-investigate if needed
+  ],
+
   // Legacy compatibility - keep for existing data
   containment_pending: [
     "contained",
@@ -119,10 +127,17 @@ export const INCIDENT_TRANSITIONS = {
     "in_progress"
   ],
 
-  // Legacy alias — manager "approves containment" = incident moves to resolved
-  containment_approved: [
-    "resolved",
-    "in_progress"
+  // L2 containment request state
+  containment_pending_approval: [
+    "containment_in_progress",   // Manager approves → IR sees incident
+    "investigation_l2"           // Manager rejects → back to L2
+  ],
+
+  // L2 investigation state after rejection
+  investigation_l2: [
+    "in_progress",
+    "containment_pending_approval",  // L2 can request again
+    "confirmed_threat"
   ],
 
   false_positive: [
@@ -177,15 +192,18 @@ export function canPerformAction(userRole, currentStatus, action) {
       allowedTransitions: {
         assigned: ["in_progress", "confirmed_threat", "escalation_pending"],
         in_progress: ["confirmed_threat", "escalation_pending", "false_positive"],
-        confirmed_threat: ["containment_pending_approval", "escalation_pending", "in_progress"]
+        confirmed_threat: ["containment_pending_approval", "escalation_pending", "in_progress"],
+        investigation_l2: ["containment_pending_approval", "in_progress", "confirmed_threat"]
       },
       allowedActions: ["request_escalation", "continue_investigation", "confirm_threat", "mark_false_positive", "escalate_to_ir", "add_note", "adjust_severity", "request_containment"]
     },
     MANAGER: {
       allowedTransitions: {
         escalation_pending: ["escalation_approved", "in_progress", "confirmed_threat"],
-        containment_action_submitted: ["containment_approved", "containment_rejected", "containment_review_again"],
-        containment_approved: [], // IR executes
+        containment_pending_approval: ["containment_in_progress", "investigation_l2"],
+        containment_action_submitted: ["containment_completed", "containment_rejected", "containment_review_again"],
+        containment_completed: ["resolved", "in_progress"],
+        containment_approved: [], // Legacy - IR executes
         containment_rejected: [], // IR resubmits
         containment_review_again: [], // IR resubmits
         containment_executed: ["resolved"],
@@ -194,6 +212,7 @@ export function canPerformAction(userRole, currentStatus, action) {
       },
       allowedActions: [
         "approve_escalation", "deny_escalation",
+        "approve_containment_request", "reject_containment_request",
         "approve_containment_action", "reject_containment_action", "request_containment_review",
         "resolve_incident", "reopen_incident",
         "lock_incident", "unlock_incident",
@@ -209,11 +228,12 @@ export function canPerformAction(userRole, currentStatus, action) {
         containment_approved: ["containment_executed"],
         containment_rejected: ["containment_in_progress"],
         containment_review_again: ["containment_in_progress"],
+        containment_completed: [], // Final state - no IR action needed
         containment_executed: ["resolved"],
         ir_in_progress: ["containment_in_progress"],
         in_progress: ["containment_in_progress"]
       },
-      allowedActions: ["submit_containment_action", "execute_containment", "investigate", "block_ip", "isolate_host", "disable_account", "patch_system", "kill_process"]
+      allowedActions: ["submit_containment_action", "update_containment_action", "execute_containment", "investigate", "block_ip", "isolate_host", "disable_account", "patch_system", "kill_process"]
     },
     soc_l1: {
       allowedTransitions: {
@@ -304,9 +324,9 @@ export function validateTransition(currentStatus, nextStatus, userRole = null, a
 // ── Expected Workflow States per Role ────────────────────────────────────────
 export const WORKFLOW_STATES = {
   L1_WORKFLOW: ["open", "assigned", "in_progress", "confirmed_threat", "false_positive"],
-  L2_WORKFLOW: ["assigned", "in_progress", "confirmed_threat", "escalation_pending"],
-  MANAGER_WORKFLOW: ["escalation_pending", "escalation_approved", "contained", "containment_pending", "resolved"],
-  IR_WORKFLOW: ["assigned", "escalation_approved", "ir_in_progress", "containment_pending", "contained"]
+  L2_WORKFLOW: ["assigned", "in_progress", "confirmed_threat", "escalation_pending", "containment_pending_approval", "investigation_l2"],
+  MANAGER_WORKFLOW: ["escalation_pending", "escalation_approved", "containment_pending_approval", "containment_action_submitted", "containment_completed", "containment_rejected", "containment_review_again", "resolved"],
+  IR_WORKFLOW: ["assigned", "escalation_approved", "ir_in_progress", "containment_in_progress", "containment_action_submitted", "containment_rejected", "containment_review_again"]
 };
 
 // ── Status Display Labels ────────────────────────────────────────────────────
@@ -316,6 +336,7 @@ export const STATUS_LABELS = {
   in_progress: "In Progress",
   in_review: "In Review",
   confirmed_threat: "Confirmed Threat",
+  escalation_requested: "Escalation Requested",
   escalation_pending: "Escalation Pending",
   escalation_approved: "Escalation Approved",
   ir_in_progress: "IR Investigation",
@@ -325,13 +346,16 @@ export const STATUS_LABELS = {
   containment_rejected: "Action Rejected",
   containment_review_again: "Action Review Requested",
   containment_executed: "Containment Executed",
+  containment_completed: "Containment Completed",
   // Legacy compatibility
   containment_pending: "Containment Pending",
-  containment_approved: "Containment Approved",
   contained: "Contained",
   false_positive: "False Positive",
   resolved: "Resolved",
   reopened: "Reopened",
+  // L2 workflow states
+  containment_pending_approval: "Containment Request - Manager Review",
+  investigation_l2: "L2 Investigation",
   // Phase 2: governance post-resolution states
   pir_pending: "PIR Pending",
   rca_pending: "RCA Pending",

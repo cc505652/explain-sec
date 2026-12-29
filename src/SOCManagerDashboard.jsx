@@ -13,7 +13,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { auth, db } from "./firebase";
 import { onAuthStateChanged } from "firebase/auth";
-import { normalizeRole, isVisibleToRole } from "./utils/roleNormalization";
+import { normalizeRole, isVisibleToRole, getVisibleToForStatus } from "./utils/roleNormalization";
 import {
   callApproveEscalation,
   callDenyEscalation,
@@ -262,7 +262,29 @@ export default function SOCManagerDashboard() {
   // 🔹 NEW: executeContainment — execute containment action for IR
   const executeContainment = async (issueId) => {
     console.log("🔘 Button clicked: executeContainment for incident", issueId);
+    
+    // HARD PERMISSION GUARD - prevent L2 from executing containment directly
     if (!authorized) { alert("Unauthorized"); return; }
+    
+    // Additional role check to prevent race conditions
+    const currentUser = auth.currentUser;
+    if (!currentUser) { alert("Unauthorized: No user"); return; }
+    
+    try {
+      const userDoc = await getDoc(doc(db, "users", currentUser.uid));
+      if (!userDoc.exists()) { alert("Unauthorized: User not found"); return; }
+      
+      const userRole = normalizeRole(userDoc.data().role);
+      if (userRole !== "soc_manager" && userRole !== "admin") {
+        alert("Unauthorized: Only SOC Managers can execute containment");
+        return;
+      }
+    } catch (err) {
+      alert("Authorization check failed");
+      console.error("Role check error:", err);
+      return;
+    }
+    
     try {
       const issueRef = doc(db, "issues", issueId);
       await updateDoc(issueRef, {
@@ -498,7 +520,8 @@ export default function SOCManagerDashboard() {
           const role = userDoc.data().role;
           console.log("Fetched role:", role);
 
-          if (role === "soc_manager" || role === "admin") {
+          const normalizedRole = normalizeRole(role);
+          if (normalizedRole === "soc_manager" || normalizedRole === "admin") {
             setAuthorized(true);
           }
         }
@@ -529,11 +552,11 @@ export default function SOCManagerDashboard() {
         id: doc.id,
         ...doc.data()
       }));
-      
+
       // Normalize role for manager query
       const normalizedRole = normalizeRole("soc_manager");
       console.log(`🔵 MANAGER ROLE NORMALIZATION - Raw role: "soc_manager" → Normalized: "${normalizedRole}"`);
-      
+
       // Use unified visibility function for manager query
       const filtered = data.filter(i => isVisibleToRole(i, normalizedRole));
       setIssues(filtered);
@@ -583,7 +606,7 @@ export default function SOCManagerDashboard() {
     const analysts = ["soc_l1", "soc_l2", "ir", "threat_hunter"];
     return analysts.map(analyst => {
       const analystIssues = issues.filter(i => 
-        i.assignedTo === analyst && !i.isDeleted
+        normalizeRole(i.assignedTo) === analyst && !i.isDeleted
       );
       return {
         name: analyst,
@@ -623,10 +646,10 @@ export default function SOCManagerDashboard() {
 
   // 🚨 STEP 2 — Manager Escalation Queue (Fixed)
   const escalationQueue = useMemo(() => {
-    return issues.filter(i => 
+    return issues.filter(i =>
       // STEP 3 — Only show escalation requests
-      i.escalationRequested === true && 
-      i.escalationApproved === false && 
+      i.escalationRequested === true &&
+      i.escalationApproved === false &&
       !i.escalationDenied &&
       !i.isDeleted
     );
@@ -710,15 +733,15 @@ export default function SOCManagerDashboard() {
     <div style={{ padding: "20px", fontFamily: "Arial, sans-serif" }}>
       {/* Header */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "30px" }}>
-        <h1 style={{ 
-          fontSize: "28px", 
-          fontWeight: "bold", 
+        <h1 style={{
+          fontSize: "28px",
+          fontWeight: "bold",
           color: "white",
           margin: 0
         }}>
           SOC Manager Dashboard
         </h1>
-        <button 
+        <button
           onClick={() => navigate("/command-console")}
           style={{
             background: "#007bff",
@@ -733,7 +756,7 @@ export default function SOCManagerDashboard() {
         >
           Command Console
         </button>
-        <button 
+        <button
           onClick={() => navigate("/analytics")}
           style={{
             background: "linear-gradient(135deg, #06b6d4, #8b5cf6)",
@@ -753,10 +776,10 @@ export default function SOCManagerDashboard() {
       {/* 1. Operations Overview */}
       <div style={glassPanel}>
         <h2 style={{ color: "#fff", marginBottom: "20px" }}>📊 Operations Overview</h2>
-        <div style={{ 
-          display: "grid", 
-          gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", 
-          gap: "12px" 
+        <div style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
+          gap: "12px"
         }}>
           <div style={statCard}>
             <div style={{ fontSize: "24px", fontWeight: "bold", color: "#fff" }}>
@@ -854,10 +877,10 @@ export default function SOCManagerDashboard() {
                 </div>
                 <div>
                   <div style={{ color: "#fff", fontSize: "12px", marginBottom: "4px" }}>
-                    Status: <span style={{ 
-                      background: incident.status === "resolved" ? "#4ade80" : 
-                                 incident.status === "in_progress" ? "#3b82f6" :
-                                 incident.status === "assigned" ? "#f59e0b" : "#ef4444",
+                    Status: <span style={{
+                      background: incident.status === "resolved" ? "#4ade80" :
+                        incident.status === "in_progress" ? "#3b82f6" :
+                          incident.status === "assigned" ? "#f59e0b" : "#ef4444",
                       padding: "2px 6px",
                       borderRadius: "4px",
                       fontSize: "10px"
@@ -872,15 +895,15 @@ export default function SOCManagerDashboard() {
                 Created: {incident.createdAt?.toDate?.()?.toLocaleString() || "Unknown"}
               </div>
               <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                <select 
+                <select
                   data-incident-id={incident.id}
-                  style={{ 
+                  style={{
                     flex: 1,
-                    padding: "6px", 
-                    borderRadius: "4px", 
-                    background: "rgba(255,255,255,0.1)", 
-                    color: "#fff", 
-                    border: "1px solid rgba(255,255,255,0.2)" 
+                    padding: "6px",
+                    borderRadius: "4px",
+                    background: "rgba(255,255,255,0.1)",
+                    color: "#fff",
+                    border: "1px solid rgba(255,255,255,0.2)"
                   }}
                 >
                   <option value="">Assign To...</option>
@@ -889,18 +912,18 @@ export default function SOCManagerDashboard() {
                   <option value="ir">ir</option>
                   <option value="threat_hunter">threat_hunter</option>
                 </select>
-                <button 
+                <button
                   onClick={() => {
                     const select = document.querySelector(`select[data-incident-id="${incident.id}"]`);
                     if (select && select.value) {
                       transferOwnership(incident.id, select.value);
                     }
                   }}
-                  style={{ 
-                    padding: "6px 12px", 
-                    borderRadius: "4px", 
-                    background: "var(--secondary)", 
-                    color: "#fff", 
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: "4px",
+                    background: "var(--secondary)",
+                    color: "#fff",
                     border: "1px solid var(--secondary)",
                     cursor: "pointer"
                   }}
@@ -909,15 +932,15 @@ export default function SOCManagerDashboard() {
                 </button>
               </div>
               <div style={{ display: "flex", gap: "8px", alignItems: "center", marginTop: "8px" }}>
-                <select 
+                <select
                   data-override-id={incident.id}
-                  style={{ 
+                  style={{
                     flex: 1,
-                    padding: "6px", 
-                    borderRadius: "4px", 
-                    background: "rgba(255,255,255,0.1)", 
-                    color: "#fff", 
-                    border: "1px solid rgba(255,255,255,0.2)" 
+                    padding: "6px",
+                    borderRadius: "4px",
+                    background: "rgba(255,255,255,0.1)",
+                    color: "#fff",
+                    border: "1px solid rgba(255,255,255,0.2)"
                   }}
                 >
                   <option value="">Override Triage...</option>
@@ -925,14 +948,14 @@ export default function SOCManagerDashboard() {
                   <option value="suspicious">Suspicious</option>
                   <option value="confirmed_threat">Confirmed Threat</option>
                 </select>
-                <button 
+                <button
                   disabled={!authorized}
                   title={!authorized ? "Incident locked by SOC Manager" : ""}
-                  style={{ 
-                    padding: "6px 12px", 
-                    borderRadius: "4px", 
-                    background: "var(--primary)", 
-                    color: "#fff", 
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: "4px",
+                    background: "var(--primary)",
+                    color: "#fff",
                     opacity: !authorized ? 0.4 : 1,
                     cursor: !authorized ? "not-allowed" : "pointer",
                     border: "1px solid var(--primary)"
@@ -946,14 +969,14 @@ export default function SOCManagerDashboard() {
                 >
                   Override Analyst Decision
                 </button>
-                <button 
+                <button
                   disabled={!authorized}
                   title={!authorized ? "Incident locked by SOC Manager" : ""}
-                  style={{ 
-                    padding: "6px 12px", 
-                    borderRadius: "4px", 
-                    background: "#ef4444", 
-                    color: "#fff", 
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: "4px",
+                    background: "#ef4444",
+                    color: "#fff",
                     opacity: !authorized ? 0.4 : 1,
                     cursor: !authorized ? "not-allowed" : "pointer",
                     border: "1px solid #ef4444"
@@ -964,14 +987,14 @@ export default function SOCManagerDashboard() {
                 </button>
               </div>
               <div style={{ display: "flex", gap: "8px", alignItems: "center", marginTop: "8px" }}>
-                <button 
+                <button
                   disabled={!authorized}
                   title={!authorized ? "Incident locked by SOC Manager" : ""}
-                  style={{ 
-                    padding: "6px 12px", 
-                    borderRadius: "4px", 
-                    background: "#dc2626", 
-                    color: "#fff", 
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: "4px",
+                    background: "#dc2626",
+                    color: "#fff",
                     opacity: !authorized ? 0.4 : 1,
                     cursor: !authorized ? "not-allowed" : "pointer"
                   }}
@@ -982,59 +1005,62 @@ export default function SOCManagerDashboard() {
                 {incident.locked ? (
                   <button
                     onClick={() => handleUnlockIncident(incident.id)}
-                    style={{background:"#10b981",color:"white"}}
+                    data-testid="unlock-incident"
+                    style={{ background: "#10b981", color: "white" }}
                   >
                     Unlock Incident
                   </button>
                 ) : (
                   <button
                     onClick={() => lockIncident(incident.id)}
-                    style={{background:"#6b7280",color:"white"}}
+                    data-testid="lock-incident"
+                    style={{ background: "#6b7280", color: "white" }}
                   >
                     Lock Incident
                   </button>
                 )}
                 <button
                   onClick={() => handleEscalateIR(incident.id)}
-                  style={{background:"#9333ea",color:"white"}}
+                  data-testid="escalate-to-ir"
+                  style={{ background: "#9333ea", color: "white" }}
                 >
                   Escalate to IR
                 </button>
                 <button
                   onClick={() => handleThreatHunt(incident.id)}
-                  style={{background:"#0ea5e9",color:"white"}}
+                  style={{ background: "#0ea5e9", color: "white" }}
                 >
                   Convert to Threat Hunt
                 </button>
                 <button
                   onClick={() => handlePIR(incident.id)}
-                  style={{background:"#22c55e",color:"white"}}
+                  style={{ background: "#22c55e", color: "white" }}
                 >
                   Tag PIR
                 </button>
                 <button
                   onClick={() => handleRCA(incident.id)}
-                  style={{background:"#f59e0b",color:"white"}}
+                  style={{ background: "#f59e0b", color: "white" }}
                 >
                   Tag RCA
                 </button>
                 <button
                   onClick={() => handleRiskAccept(incident.id)}
-                  style={{background:"#10b981",color:"white"}}
+                  style={{ background: "#10b981", color: "white" }}
                 >
                   Accept Risk
                 </button>
               </div>
               <div style={{ display: "flex", gap: "8px", alignItems: "center", marginTop: "8px" }}>
-                <select 
+                <select
                   data-risk-id={incident.id}
-                  style={{ 
+                  style={{
                     flex: 1,
-                    padding: "6px", 
-                    borderRadius: "4px", 
-                    background: "rgba(255,255,255,0.1)", 
-                    color: "#fff", 
-                    border: "1px solid rgba(255,255,255,0.2)" 
+                    padding: "6px",
+                    borderRadius: "4px",
+                    background: "rgba(255,255,255,0.1)",
+                    color: "#fff",
+                    border: "1px solid rgba(255,255,255,0.2)"
                   }}
                 >
                   <option value="">Mark Business Risk...</option>
@@ -1043,18 +1069,18 @@ export default function SOCManagerDashboard() {
                   <option value="High">High</option>
                   <option value="Critical">Critical</option>
                 </select>
-                <button 
+                <button
                   onClick={() => {
                     const select = document.querySelector(`select[data-risk-id="${incident.id}"]`);
                     if (select && select.value) {
                       markBusinessRisk(incident.id, select.value);
                     }
                   }}
-                  style={{ 
-                    padding: "6px 12px", 
-                    borderRadius: "4px", 
-                    background: "#f59e0b", 
-                    color: "#fff", 
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: "4px",
+                    background: "#f59e0b",
+                    color: "#fff",
                     border: "1px solid #f59e0b",
                     cursor: "pointer"
                   }}
@@ -1068,7 +1094,7 @@ export default function SOCManagerDashboard() {
       </div>
 
       {/* 4. Containment Approval Queue */}
-      <div style={glassPanel}>
+      <div style={glassPanel} data-testid="containment-queue">
         <h2 style={{ color: "#fff", marginBottom: "20px" }}>🛡️ Containment Lifecycle</h2>
         {containmentQueue.length === 0 ? (
           <div style={{ color: "#aaa", textAlign: "center", padding: "20px" }}>
@@ -1137,6 +1163,7 @@ export default function SOCManagerDashboard() {
                         </button>
                         <button
                           disabled={!authorized}
+                          data-testid="reject-containment"
                           style={{
                             padding: "6px 12px",
                             borderRadius: "4px",
@@ -1170,6 +1197,7 @@ export default function SOCManagerDashboard() {
                       <>
                         <button
                           disabled={!authorized}
+                          data-testid="approve-containment"
                           style={{
                             padding: "6px 12px",
                             borderRadius: "4px",
@@ -1209,11 +1237,13 @@ export default function SOCManagerDashboard() {
                             cursor: "pointer"
                           }}
                           onClick={() => assignToSOC(incident.id, "soc_l2")}
+                          data-testid="reassign-incident"
                         >
                           Reassign Incident
                         </button>
                         <button
                           disabled={!authorized}
+                          data-testid="close-incident"
                           style={{
                             padding: "6px 12px",
                             borderRadius: "4px",
@@ -1281,13 +1311,13 @@ export default function SOCManagerDashboard() {
               <div style={{ color: "#aaa", fontSize: "12px", marginBottom: "12px" }}>
                 Resolved: {incident.updatedAt?.toDate?.()?.toLocaleString() || "Unknown"}
               </div>
-              <button 
+              <button
                 onClick={() => reopenIncident(incident.id)}
-                style={{ 
-                  padding: "6px 12px", 
-                  borderRadius: "4px", 
-                  background: "rgba(239,68,68,0.2)", 
-                  color: "#fff", 
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: "4px",
+                  background: "rgba(239,68,68,0.2)",
+                  color: "#fff",
                   border: "1px solid rgba(239,68,68,0.3)",
                   cursor: "pointer"
                 }}

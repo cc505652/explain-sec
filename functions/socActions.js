@@ -46,11 +46,11 @@ const db = admin.firestore();
 const TRANSITIONS = {
   open:                  ["assigned", "in_progress", "false_positive", "threat_hunt"],
   assigned:              ["in_progress", "false_positive", "open", "escalation_pending", "confirmed_threat", "threat_hunt"],
-  in_progress:           ["confirmed_threat", "false_positive", "escalation_pending", "resolved", "threat_hunt"],
+  in_progress:           ["confirmed_threat", "false_positive", "escalation_pending", "resolved", "threat_hunt", "containment_pending"],
   confirmed_threat:      ["escalation_pending", "in_progress", "false_positive", "threat_hunt"],
   escalation_pending:    ["escalation_approved", "confirmed_threat", "in_progress"],
-  escalation_approved:   ["ir_in_progress", "containment_pending"],
-  ir_in_progress:        ["containment_pending", "contained"],
+  escalation_approved:   ["ir_in_progress", "containment_pending", "containment_in_progress"],
+  ir_in_progress:        ["containment_pending", "contained", "containment_in_progress"],
   containment_pending:   ["contained", "ir_in_progress"],
   contained:             ["resolved"],
   false_positive:        ["open", "resolved", "risk_accepted"],
@@ -63,6 +63,15 @@ const TRANSITIONS = {
   rca_completed:         ["resolved"],
   pir_pending:           ["pir_completed"],
   pir_completed:         ["resolved"],
+  // ── Enterprise containment workflow (matches client-side state machine) ────
+  containment_pending_approval: ["containment_in_progress", "investigation_l2"],
+  investigation_l2:      ["in_progress", "containment_pending_approval", "confirmed_threat"],
+  containment_in_progress: ["containment_action_submitted", "in_progress"],
+  containment_action_submitted: ["containment_completed", "containment_rejected", "containment_review_again", "in_progress"],
+  containment_completed: ["resolved", "in_progress"],
+  containment_rejected:  ["containment_in_progress", "in_progress"],
+  containment_review_again: ["containment_in_progress", "in_progress"],
+  containment_executed:  ["resolved"],
 };
 
 function validateTransition(from, to) {

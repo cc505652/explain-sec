@@ -109,7 +109,6 @@ export default function SubmitIssue() {
 
         escalated: false,
         escalatedAt: null,
-        escalatedTo: null,
 
         statusHistory: [
           { status: "open", at: Timestamp.now() },
