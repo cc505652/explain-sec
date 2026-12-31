@@ -28,6 +28,7 @@ import { callUpdateRole, callDeleteUser } from './utils/socFunctions';
 import { normalizeRole, isVisibleToRole } from "./utils/roleNormalization";
 import { hasPermission, PERMISSIONS } from "./security/permissions";
 import { logSecurityEvent, AUDIT_ACTIONS, mapLegacyAction } from "./security/auditEngine";
+import { canViewAnalytics, canViewAuditLogs } from "./security/policies";
 
 // Role types mapping for conditional form fields
 const ROLE_TYPES = {
@@ -1000,10 +1001,13 @@ export default function AdminDashboard() {
         <div style={{ display: "flex", gap: 8 }}>
           {/* PERMISSION MIGRATION (Phase 1): Analytics tab is now gated by the
               centralized permission engine. Fallback to normalizeRole check preserves
-              exact existing behavior (admin always had the analytics tab). */}
+              exact existing behavior (admin always had the analytics tab).
+              GOVERNANCE BRIDGE (Phase 2): canViewAnalytics() policy bridge added
+              as additional OR path — same roles, parallel authorization path. */}
           {['users', 'roles', 'audit', 'config',
             ...(hasPermission(normalizeRole(userRole), PERMISSIONS.VIEW_ANALYTICS)
                 || normalizeRole(userRole) === 'admin'
+                || canViewAnalytics(normalizeRole(userRole))
               ? ['analytics'] : [])].map(tab => (
             <button
               key={tab}

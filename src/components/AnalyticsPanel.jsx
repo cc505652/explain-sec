@@ -26,6 +26,7 @@ import {
 } from "../utils/analyticsEngine";
 import { getRiskPill } from "../utils/riskEngine";
 import { hasPermission, PERMISSIONS } from "../security/permissions";
+import { canViewAnalytics } from "../security/policies";
 
 /* ─── ROLE ACCESS MATRIX ─────────────────────────────────────────────────── */
 //
@@ -34,9 +35,15 @@ import { hasPermission, PERMISSIONS } from "../security/permissions";
 // This preserves exact existing behavior while beginning adoption of the
 // centralized permission abstraction layer.
 //
+// GOVERNANCE BRIDGE (Phase 2): canViewAnalytics() from the policy registry
+// is wired as an additional OR path. It returns true for exactly the same
+// roles (admin, soc_manager) that hasPermission already grants — this is
+// a compatibility bridge, not a behavior change.
+//
 // Mapping rationale:
 //   VIEW_ANALYTICS + EXPORT_ANALYTICS → "full"   (admin, soc_manager)
 //   VIEW_ANALYTICS only               → "full"   (same roles today)
+//   canViewAnalytics(role)             → "full"   (same roles — policy bridge)
 //   No VIEW_ANALYTICS                 → fallback to ROLE_ACCESS map
 //
 // The ROLE_ACCESS map is retained as a compatibility fallback because the
@@ -57,6 +64,11 @@ const ROLE_ACCESS = {
 function getAccessLevel(role) {
   // Phase 1 permission engine: check centralized permissions first
   if (hasPermission(role, PERMISSIONS.VIEW_ANALYTICS)) {
+    return "full";
+  }
+
+  // Phase 2 governance bridge: check policy registry (same roles — compatibility path)
+  if (canViewAnalytics(role)) {
     return "full";
   }
 
@@ -498,8 +510,10 @@ export default function AnalyticsPanel({ userRole = "analyst" }) {
 
           {/* Export */}
           {/* PERMISSION MIGRATION (Phase 1): Export buttons now check centralized
-              permission engine first, with accessLevel fallback for compatibility */}
-          {(hasPermission(userRole, PERMISSIONS.EXPORT_ANALYTICS) || accessLevel === "full") && (
+              permission engine first, with accessLevel fallback for compatibility.
+              GOVERNANCE BRIDGE (Phase 2): canViewAnalytics() policy bridge added
+              as additional OR path — same roles, parallel authorization path. */}
+          {(hasPermission(userRole, PERMISSIONS.EXPORT_ANALYTICS) || accessLevel === "full" || canViewAnalytics(userRole)) && (
             <>
               <button onClick={handleExportCSV} style={{
                 padding: "8px 14px", borderRadius: 10,
