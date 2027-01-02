@@ -26,6 +26,7 @@ import {
   callPerformContainment,
   callUpdateIncidentStatus,
 } from "./utils/socFunctions";
+import { appendTimelineEvent, TIMELINE_EVENTS } from "./security/timelineEngine";
 import React from "react";
 
 /* ---------- SLA HELPERS (reused from Analyst Console) ---------- */
@@ -690,6 +691,16 @@ export default function AnalystDashboard() {
         }),
         updatedAt: serverTimestamp()
       });
+
+      // ── Timeline: note added (fire-and-forget) ──
+      appendTimelineEvent({
+        incidentId: issueId,
+        eventType: TIMELINE_EVENTS.NOTE_ADDED,
+        actorId: auth.currentUser?.uid,
+        actorRole: normalizedRole || "unknown",
+        metadata: { noteLength: noteText?.length || 0 },
+      });
+
       setNoteText("");
     } catch (err) {
       console.error("Note failed", err);
@@ -712,6 +723,17 @@ export default function AnalystDashboard() {
         urgency: newUrgency,
         updatedAt: serverTimestamp()
       });
+
+      // ── Timeline: severity changed (fire-and-forget) ──
+      appendTimelineEvent({
+        incidentId: issueId,
+        eventType: TIMELINE_EVENTS.SEVERITY_CHANGED,
+        actorId: auth.currentUser?.uid,
+        actorRole: normalizedRole || "unknown",
+        previousState: issue.urgency || null,
+        newState: newUrgency,
+      });
+
       setToast(`✅ Urgency updated to ${newUrgency}`);
     } catch (err) {
       console.error("Severity adjustment failed", err);
